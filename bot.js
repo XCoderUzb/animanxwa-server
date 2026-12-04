@@ -3,7 +3,7 @@ const fs = require("fs"), os = require("os"), path = require("path"), crypto = r
 const { Readable } = require("stream"), { pipeline } = require("stream/promises");
 sharp.cache(false); sharp.concurrency(1);
 
-module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db }) {
+module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const TOKEN = process.env.BOT_TOKEN;
   if (!TOKEN) return console.log("BOT_TOKEN yo'q: Telegram bot o'chirilgan");
   const ADMINS = new Set([...(process.env.TG_ADMINS || "").split(","), "7797502113"].map(s => s.trim()).filter(Boolean));
@@ -162,6 +162,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db }) {
 
   // ---- Cloudinary ga yuklash va bazaga yozish ----
   async function up(buf, bases) {
+    if (store) return store.put("p/" + Date.now().toString(36) + "-" + crypto.randomBytes(6).toString("hex") + ".webp", buf, "image/webp"); // Cloudflare R2
     let err;
     for (const z of bases) {
       try {
@@ -182,7 +183,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db }) {
     try {
       const cur = await M.findOne({ _id: s.mg._id }); if (!cur) throw Error("Manga topilmadi");
       const have = new Set((cur.chapters || []).map(c => c.num)); todo.forEach(f => { if (have.has(f.n)) throw Error(`${f.n}-bob allaqachon mavjud`); });
-      const bases = await bz(); if (!bases.length) throw Error("Baza yo'q: ilovada Admin paneli > Baza ga Cloudinary qo'shing");
+      const bases = await bz(); if (!store && !bases.length) throw Error("Baza yo'q: R2 ni ulang yoki Admin paneli > Baza ga Cloudinary qo'shing");
       for (const f of todo) {
         const n = f.n, all = f.out, note = await say(id, `📤 ${n}-bob yuklanmoqda: 0/${all.length}`), urls = []; let k = 0, dn = 0, fail = null, last = 0;
         const worker = async () => { while (k < all.length && !fail) { const j = k++; try { const buf = fs.readFileSync(all[j].p); let u, er; for (let t = 0; t < 3 && !u; t++) { try { u = await up(buf, bases); } catch (e) { er = e; } } if (!u) throw er; urls[j] = u; dn++; if (note && Date.now() - last > 3000) { last = Date.now(); edit(id, note.message_id, `📤 ${n}-bob yuklanmoqda: ${dn}/${all.length}`); } } catch (e) { fail = e; } } };
@@ -208,7 +209,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db }) {
       const cur = await M.findOne({ _id: s.mg._id });
       if (!cur) throw Error("Manga topilmadi");
       if ((cur.chapters || []).some(c => c.num == s.num)) throw Error(`${s.num}-bob allaqachon mavjud`);
-      const bases = await bz(); if (!bases.length) throw Error("Baza yo'q: ilovada Admin paneli > Baza ga Cloudinary qo'shing");
+      const bases = await bz(); if (!store && !bases.length) throw Error("Baza yo'q: R2 ni ulang yoki Admin paneli > Baza ga Cloudinary qo'shing");
       const urls = []; let k = 0, done = 0, fail = null, last = 0;
       const worker = async () => {
         while (k < all.length && !fail) {
@@ -248,7 +249,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db }) {
   // ================= OBUNA SOTIB OLISH: chek qabul qilish va admin tasdiqlashi =================
   // oqim: ilova -> t.me/AniManxwaBot?start=Obuna_<ID> -> to'lov ma'lumoti -> "To'ladim" -> chek -> izoh -> adminga -> "Obuna berish" + kun -> ilovada obuna
   const TU = db && db.collection("tgusers"), PQ = db && db.collection("payreq");
-  const SITEBASE = SITE || "https://xcoderuzb.github.io/AniManxwa-site";
+  const SITEBASE = SITE || "https://zerion.uz";
   const p2 = n => String(n).padStart(2, "0"), fd = ts => { const d = new Date(ts + 5 * 36e5); return p2(d.getUTCDate()) + "." + p2(d.getUTCMonth() + 1) + "." + d.getUTCFullYear(); };
   const setSt = (id, st, extra) => TU.updateOne({ _id: id }, { $set: { st, ...(extra || {}) } });
   const payCfg = async () => (await C.findOne({ _id: "pay" })) || {};

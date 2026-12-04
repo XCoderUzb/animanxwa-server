@@ -1,3 +1,14 @@
+// --- Cloudflare R2 (S3 bilan mos) ombori: rasmlar shu yerga yuklanadi, cdn orqali beriladi. Kalitlar faqat Render o'zgaruvchilarida ---
+let store = null;
+try {
+  const E = process.env;
+  if (E.S3_ENDPOINT && E.S3_BUCKET && E.S3_KEY && E.S3_SECRET && E.CDN_URL) {
+    const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3"), cdn = E.CDN_URL.replace(/\/+$/, "");
+    const s3 = new S3Client({ region: "auto", endpoint: E.S3_ENDPOINT, forcePathStyle: true, credentials: { accessKeyId: E.S3_KEY, secretAccessKey: E.S3_SECRET }, requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED" });
+    store = { put: async (key, body, ct) => { await s3.send(new PutObjectCommand({ Bucket: E.S3_BUCKET, Key: key, Body: body, ContentType: ct, CacheControl: "public, max-age=31536000, immutable" })); return cdn + "/" + key; } };
+    console.log("R2 ombori ulandi:", cdn);
+  }
+} catch (e) { console.error("R2 ulanmadi (Cloudinary ishlayveradi):", e.message); }
 const express = require("express"), cors = require("cors"), crypto = require("crypto"), { MongoClient, ObjectId } = require("mongodb");
 const { MONGODB_URI, ADMIN_PASS_1, ADMIN_PASS_2 } = process.env;
 if (!MONGODB_URI || !ADMIN_PASS_1 || !ADMIN_PASS_2) { console.error("MONGODB_URI, ADMIN_PASS_1 va ADMIN_PASS_2 kerak"); process.exit(1); }
@@ -182,7 +193,14 @@ app.post("/api/rate/:id", wrap(async (q, r) => {
 }));
 
 // --- baza (Cloudinary): ko'rish 1-darajadan, qo'shish/o'chirish faqat 2-darajadan ---
-app.get("/api/admin/baza", adm(1), wrap(async (q, r) => r.json({ list: await bz() })));
+app.get("/api/admin/baza", adm(1), wrap(async (q, r) => r.json({ list: await bz(), r2: !!store })));
+const EXT = { "image/webp": "webp", "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "video/mp4": "mp4", "video/webm": "webm" };
+app.post("/api/admin/up", adm(1), express.raw({ type: () => true, limit: "40mb" }), wrap(async (q, r) => { // ilovadan yuklash: server R2 ga yozadi
+  if (!store) return r.status(400).json({ error: "R2 ulanmagan (Render o'zgaruvchilarini tekshiring)" });
+  const ct = String(q.headers["content-type"] || "").split(";")[0].trim(), ext = EXT[ct];
+  if (!ext || !Buffer.isBuffer(q.body) || !q.body.length) return r.status(400).json({ error: "Fayl turi qabul qilinmaydi: " + (ct || "noma'lum") });
+  r.json({ url: await store.put("u/" + new Date().toISOString().slice(0, 7) + "/" + crypto.randomBytes(8).toString("hex") + "." + ext, q.body, ct) });
+}));
 app.post("/api/admin/baza", adm(2), wrap(async (q, r) => {
   const c = str((q.body || {}).cloud, 80).trim(), p = str((q.body || {}).preset, 80).trim();
   if (!c || !p) return r.status(400).json({ error: "Ikkala maydonni to'ldiring" });
@@ -365,6 +383,6 @@ MongoClient.connect(MONGODB_URI).then(async c => {
   const d = c.db("animanxwa"); M = d.collection("manga"); P = d.collection("pages"); C = d.collection("cfg"); N = d.collection("notif"); D = d.collection("dev"); R = d.collection("rates"); A = d.collection("ads"); U = d.collection("users"); S = d.collection("sites"); SM = d.collection("smanga"); SP = d.collection("spages"); SR = d.collection("srates"); L = d.collection("rlog"); G = d.collection("acc"); GC = d.collection("acode"); GC.createIndex({ at: 1 }, { expireAfterSeconds: 900 }).catch(() => {}); L.createIndex({ d: 1 }, { expireAfterSeconds: 34000000 }).catch(() => {});
   try { await C.updateOne({ _id: "sinov" }, { $set: { t: Date.now() } }, { upsert: true }); await C.deleteOne({ _id: "sinov" }); console.log("MongoDB yozish sinovi: OK"); }
   catch (e) { console.error("MongoDB yozish sinovi XATO. Atlas > Database Access > foydalanuvchiga 'Read and write to any database' huquqini bering:", e.message); }
-  try { require("./bot")({ app, M, P, bz, notifyChapter, D, C, G, db: d }); } catch (e) { console.error("Bot yuklanmadi (API ishlayveradi):", e.message); }
+  try { require("./bot")({ app, M, P, bz, notifyChapter, D, C, G, db: d, store }); } catch (e) { console.error("Bot yuklanmadi (API ishlayveradi):", e.message); }
   app.listen(process.env.PORT || 3000, () => console.log("Server tayyor"));
 }).catch(e => { console.error("MongoDB ga ulanib bo'lmadi:", e.message); process.exit(1); });
