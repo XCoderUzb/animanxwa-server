@@ -17,7 +17,7 @@ const app = express(); app.disable("x-powered-by"); app.set("trust proxy", 1); a
 try { app.use(require("compression")()); } catch (e) { console.log("compression o'rnatilmagan"); }
 let MCACHE = { t: 0, j: "", s: "" }; // manga ro'yxati 20 soniya xotirada turadi (ko'p foydalanuvchida server tez ishlashi uchun)
 app.use((q, r, n) => { if (q.method !== "GET" && /^\/api\/admin\//.test(q.path)) MCACHE.t = 0; n(); });
-let M, P, C, N, D, R, A, U, S, SM, SP, SR, L, G, GC; // manga, pages, cfg, bildirishnomalar, qurilmalar, baholar
+let M, P, C, N, D, R, A, U, S, SM, SP, SR, L, G, GC, CM, RL; // manga, pages, cfg, bildirishnomalar, qurilmalar, baholar
 
 const sign = o => { const b = Buffer.from(JSON.stringify(o)).toString("base64url"); return b + "." + crypto.createHmac("sha256", SECRET).update(b).digest("base64url"); };
 const verify = t => { try { const [b, s] = String(t).split("."); const e = crypto.createHmac("sha256", SECRET).update(b).digest("base64url");
@@ -130,6 +130,52 @@ app.put("/api/auth/data", wrap(async (q, r) => { // saqlanganlar, o'qilgan bobla
   if (JSON.stringify(data).length > 400000) return r.status(413).json({ error: "Ma'lumot juda katta" });
   await G.updateOne({ _id: a._id }, { $set: { data } }); r.json(data);
 }));
+
+// ================= FIKRLAR (komentlar): manga ostida (c=0) va har bir bob oxirida =================
+const cmtRate = new Map(); // akkaunt -> vaqtlar (spamga qarshi)
+const mgOK = async (q, mid) => { const mg = await M.findOne({ _id: mid }, { projection: { age: 1, chapters: 1 } }); if (!mg) return { e: [404, "Manga topilmadi"] }; if (mg.age >= 18 && !(viewer(q) >= 18)) return { e: [403, "Bu manga 18+"] }; return { mg }; };
+app.get("/api/comments", wrap(async (q, r) => {
+  const mid = +q.query.m, cid = +q.query.c || 0, before = +q.query.before || Date.now() + 1e3, ok = await mgOK(q, mid);
+  if (ok.e) return r.status(ok.e[0]).json({ error: ok.e[1] });
+  const t = gsess(q), l = await CM.find({ m: mid, c: cid, at: { $lt: before } }).sort({ at: -1 }).limit(21).toArray();
+  r.set("Cache-Control", "private, no-cache").json({ more: l.length > 20, list: l.slice(0, 20).map(x => ({ id: x._id, name: x.name, pic: x.pic || "", text: x.text, at: x.at, mine: !!(t && t.g && t.g === x.g) })) });
+}));
+app.post("/api/comments", wrap(async (q, r) => {
+  const t = gsess(q); if (!t || !t.g) return r.status(401).json({ error: "Fikr yozish uchun Google orqali kiring", need: "login" });
+  const b = q.body || {}, mid = +b.m, cid = +b.c || 0, text = str(b.text, 600).replace(/\s+\n/g, "\n").trim();
+  if (text.length < 2) return r.status(400).json({ error: "Fikr juda qisqa" });
+  const ok = await mgOK(q, mid); if (ok.e) return r.status(ok.e[0]).json({ error: ok.e[1] });
+  if (cid && !(ok.mg.chapters || []).some(x => x.id === cid)) return r.status(404).json({ error: "Bob topilmadi" });
+  const now = Date.now(), h = (cmtRate.get(t.g) || []).filter(x => now - x < 864e5);
+  if (h.filter(x => now - x < 6e4).length >= 3 || h.length >= 60) return r.status(429).json({ error: "Juda tez-tez yozyapsiz, biroz kuting" });
+  const a = await G.findOne({ _id: t.g }); if (!a) return r.status(401).json({ error: "Akkaunt topilmadi", need: "login" });
+  if (await CM.findOne({ g: t.g, m: mid, c: cid, text, at: { $gt: now - 3e5 } })) return r.status(400).json({ error: "Bu fikr allaqachon yuborilgan" });
+  h.push(now); cmtRate.set(t.g, h);
+  const doc = { _id: crypto.randomBytes(8).toString("hex"), m: mid, c: cid, g: t.g, name: str(a.name || "Foydalanuvchi", 40), pic: str(a.picture || "", 300), text, at: now };
+  await CM.insertOne(doc); r.json({ id: doc._id, name: doc.name, pic: doc.pic, text, at: now, mine: true });
+}));
+app.delete("/api/comments/:id", wrap(async (q, r) => { // o'zining fikrini yoki admin istalganini o'chiradi
+  const x = await CM.findOne({ _id: String(q.params.id) }); if (!x) return r.json({ ok: 1 });
+  const a = verify((q.headers.authorization || "").replace(/^Bearer /, "")), t = gsess(q);
+  if (!((a && a.lvl >= 1) || (t && t.g && t.g === x.g))) return r.status(403).json({ error: "Ruxsat yo'q" });
+  await CM.deleteOne({ _id: x._id }); r.json({ ok: 1 });
+}));
+
+// ================= REELS (qisqa videolar): har biri biror mangaga bog'langan =================
+app.get("/api/reels", wrap(async (q, r) => {
+  const before = +q.query.before || Date.now() + 1e3, l = await RL.find({ at: { $lt: before } }).sort({ at: -1 }).limit(30).toArray();
+  const ms = new Map((await M.find({ _id: { $in: [...new Set(l.map(x => x.mid))] } }, { projection: { age: 1, title: 1, type: 1 } }).toArray()).map(m => [m._id, m])), adult = viewer(q) >= 18;
+  r.set("Cache-Control", "private, no-cache").json({ list: l.filter(x => ms.has(x.mid) && (adult || !(ms.get(x.mid).age >= 18))).map(x => ({ id: x._id, mid: x.mid, src: x.src, title: x.title || "", text: x.text || "", likes: x.likes || 0, views: x.views || 0, at: x.at, mt: ms.get(x.mid).title })) });
+}));
+app.post("/api/reel/:id/view", wrap(async (q, r) => { await RL.updateOne({ _id: String(q.params.id) }, { $inc: { views: 1 } }); r.json({ ok: 1 }); }));
+app.post("/api/reel/:id/like", wrap(async (q, r) => { await RL.updateOne({ _id: String(q.params.id) }, { $inc: { likes: (q.body || {}).on === false ? -1 : 1 } }); r.json({ ok: 1 }); }));
+app.post("/api/admin/reel", adm(1), wrap(async (q, r) => {
+  const b = q.body || {}, mid = +b.mid, src = str(b.src, 500);
+  if (!/^https:\/\//.test(src)) return r.status(400).json({ error: "Video havolasi noto'g'ri" });
+  if (!(await M.findOne({ _id: mid }, { projection: { _id: 1 } }))) return r.status(404).json({ error: "Manga topilmadi" });
+  const id = crypto.randomBytes(6).toString("hex"); await RL.insertOne({ _id: id, mid, src, title: str(b.title, 100), text: str(b.text, 300), likes: 0, views: 0, at: Date.now() }); r.json({ id });
+}));
+app.delete("/api/admin/reel/:id", adm(1), wrap(async (q, r) => { await RL.deleteOne({ _id: String(q.params.id) }); r.json({ ok: 1 }); }));
 
 // --- admin kirish: parol serverda tekshiriladi ---
 app.post("/api/auth", wrap(async (q, r) => {
@@ -380,7 +426,7 @@ app.delete("/api/s/:slug/manga/:id/chapter/:cid", sauth, own, wrap(async (q, r) 
 
 app.use((e, q, r, n) => r.status(400).json({ error: "Noto'g'ri so'rov" }));
 MongoClient.connect(MONGODB_URI).then(async c => {
-  const d = c.db("animanxwa"); M = d.collection("manga"); P = d.collection("pages"); C = d.collection("cfg"); N = d.collection("notif"); D = d.collection("dev"); R = d.collection("rates"); A = d.collection("ads"); U = d.collection("users"); S = d.collection("sites"); SM = d.collection("smanga"); SP = d.collection("spages"); SR = d.collection("srates"); L = d.collection("rlog"); G = d.collection("acc"); GC = d.collection("acode"); GC.createIndex({ at: 1 }, { expireAfterSeconds: 900 }).catch(() => {}); L.createIndex({ d: 1 }, { expireAfterSeconds: 34000000 }).catch(() => {});
+  const d = c.db("animanxwa"); M = d.collection("manga"); P = d.collection("pages"); C = d.collection("cfg"); N = d.collection("notif"); D = d.collection("dev"); R = d.collection("rates"); A = d.collection("ads"); U = d.collection("users"); S = d.collection("sites"); SM = d.collection("smanga"); SP = d.collection("spages"); SR = d.collection("srates"); L = d.collection("rlog"); G = d.collection("acc"); GC = d.collection("acode"); CM = d.collection("cmt"); RL = d.collection("reels"); CM.createIndex({ m: 1, c: 1, at: -1 }).catch(() => {}); GC.createIndex({ at: 1 }, { expireAfterSeconds: 900 }).catch(() => {}); L.createIndex({ d: 1 }, { expireAfterSeconds: 34000000 }).catch(() => {});
   try { await C.updateOne({ _id: "sinov" }, { $set: { t: Date.now() } }, { upsert: true }); await C.deleteOne({ _id: "sinov" }); console.log("MongoDB yozish sinovi: OK"); }
   catch (e) { console.error("MongoDB yozish sinovi XATO. Atlas > Database Access > foydalanuvchiga 'Read and write to any database' huquqini bering:", e.message); }
   try { require("./bot")({ app, M, P, bz, notifyChapter, D, C, G, db: d, store }); } catch (e) { console.error("Bot yuklanmadi (API ishlayveradi):", e.message); }
