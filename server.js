@@ -56,6 +56,14 @@ app.get("/api/chapter/:m/:c", wrap(async (q, r) => {
   let lim = null;
   if (mg && v !== 99) { // adminlar uchun cheklov yo'q
     const cs = [...(mg.chapters || [])].sort((a, b) => a.num - b.num), idx = cs.findIndex(x => x.id == cid);
+    const chap = idx >= 0 ? cs[idx] : null;
+    if (chap && chap.vip) { // obuna (VIP) bob: faqat obunachi o'qiydi (akkaunt yoki qurilma ID si bo'yicha)
+      const t0 = gsess(q), ids = [];
+      if (t0 && t0.g) { const a0 = await G.findOne({ _id: t0.g }); if (a0 && a0.uid) ids.push(a0.uid); }
+      const xu = String(q.headers["x-uid"] || ""); if (/^\d{10,40}$/.test(xu)) ids.push(xu);
+      let prem = false; for (const u2 of ids) { const dv = await D.findOne({ _id: u2 }); if (dv && dv.premium > Date.now()) prem = true; }
+      if (!prem) return r.status(403).json({ error: "Ushbu bobni o'qish uchun Obuna talab qilinadi", need: "vip" });
+    }
     if (idx >= FREE) {
       const t = gsess(q); if (!t || !t.g) return r.status(403).json({ error: "Bu bobni o'qish uchun akkaunt yarating yoki kiring", need: "login" });
       const a = await G.findOne({ _id: t.g }); if (!a) return r.status(403).json({ error: "Akkaunt topilmadi, qayta kiring", need: "login" });
@@ -82,7 +90,7 @@ app.post("/api/auth/google", wrap(async (q, r) => { // login.html chaqiradi: Goo
   const b = q.body || {}, at = str(b.token, 4000), n = str(b.n, 80);
   if (!at || !/^[\w-]{16,80}$/.test(n)) return r.status(400).json({ error: "So'rov noto'g'ri" });
   const g = await (await fetch("https://oauth2.googleapis.com/tokeninfo?access_token=" + encodeURIComponent(at))).json();
-  if ((g.aud !== GCID && g.azp !== GCID) || !g.sub) return r.status(401).json({ error: "Google tekshiruvi o'tmadi" });
+  if (!gok(g)) return r.status(401).json({ error: gbad(g) });
   const pr = await fetch("https://people.googleapis.com/v1/people/me?personFields=names,photos,emailAddresses,birthdays", { headers: { Authorization: "Bearer " + at } });
   const p = pr.ok ? await pr.json() : {};
   let bd = null; for (const x of p.birthdays || []) { const d = x.date; if (d && d.year && d.month && d.day) { bd = d.year + "-" + pad(d.month) + "-" + pad(d.day); if (x.metadata && x.metadata.source && x.metadata.source.type == "ACCOUNT") break; } }
@@ -96,11 +104,39 @@ const gout = (a, uid) => ({ token: sign({ g: a._id, bd: a.bd || null, exp: Date.
 app.post("/api/auth/web", wrap(async (q, r) => { // sayt (zerion.uz) fikr yozish uchun: faqat ism/pochta/rasm, tug'ilgan sana so'ralmaydi
   const at = str((q.body || {}).token, 4000); if (!at) return r.status(400).json({ error: "So'rov noto'g'ri" });
   const g = await (await fetch("https://oauth2.googleapis.com/tokeninfo?access_token=" + encodeURIComponent(at))).json();
-  if ((g.aud !== GCID && g.azp !== GCID) || !g.sub) return r.status(401).json({ error: "Google tekshiruvi o'tmadi" });
+  if (!gok(g)) return r.status(401).json({ error: gbad(g) });
   const u = await (await fetch("https://www.googleapis.com/oauth2/v3/userinfo", { headers: { Authorization: "Bearer " + at } })).json().catch(() => ({}));
   await G.updateOne({ _id: g.sub }, { $set: { email: str(g.email, 120), name: str(u.name || g.email || "Foydalanuvchi", 80), picture: str(u.picture || "", 400), at: Date.now() }, $setOnInsert: { first: Date.now() } }, { upsert: true });
   r.json(gout(await G.findOne({ _id: g.sub }), ""));
 }));
+app.get("/api/auth/cfg", (q, r) => r.set("Cache-Control", "no-cache").json({ gclient: GIDS[0] })); // sayt va ilova Client ID ni shu yerdan oladi: bir joyda o'zgartiriladi
+async function bindUid(a, uid) { // akkaunt boshqa qurilmada ochilgan bo'lsa, o'sha ID ga o'tamiz va obuna yo'qolmasin
+  if (a.uid && a.uid !== uid) {
+    const [x, y] = await Promise.all([D.findOne({ _id: uid }), D.findOne({ _id: a.uid })]), pm = Math.max((x && x.premium) || 0, (y && y.premium) || 0);
+    if (pm) await D.updateOne({ _id: a.uid }, { $set: { premium: pm } }, { upsert: true }); return a.uid;
+  }
+  if (!a.uid) await G.updateOne({ _id: a._id }, { $set: { uid } }); return uid;
+}
+app.post("/api/auth/tg/start", wrap(async (q, r) => { // ilova: Telegram orqali kirishni boshlaydi (bot tasdiqlaydi)
+  const b = q.body || {}, n = str(b.n, 40).toLowerCase(), uid = str(b.uid, 40);
+  if (!/^[a-f0-9]{16,40}$/.test(n) || !/^\d{10,40}$/.test(uid)) return r.status(400).json({ error: "So'rov noto'g'ri" });
+  await GC.insertOne({ _id: "tg:" + n, uid, done: false, at: new Date() }); r.json({ ok: 1 });
+}));
+app.post("/api/auth/tg/poll", wrap(async (q, r) => {
+  const n = str((q.body || {}).n, 40).toLowerCase(), d = await GC.findOne({ _id: "tg:" + n });
+  if (!d) return r.status(404).json({ error: "Kirish so'rovi eskirgan. Qaytadan urinib ko'ring" });
+  if (!d.done || !d.sub) return r.json({ wait: 1 });
+  await GC.deleteOne({ _id: d._id }); const a = await G.findOne({ _id: d.sub }); if (!a) return r.status(400).json({ error: "Akkaunt topilmadi" });
+  r.json(gout(a, await bindUid(a, d.uid)));
+}));
+// onlayn foydalanuvchilar: har 30 soniyada "ping"; 75 soniya ichida bo'lganlar sanaladi
+const PING = new Map(); let PST = { t: 0, site: 0, app: 0, m: new Map() };
+app.post("/api/ping", (q, r) => {
+  const b = q.body || {}, c = String(b.c || "").slice(0, 40); if (!/^[\w-]{6,40}$/.test(c)) return r.json({});
+  const now = Date.now(), mm = +b.m || 0; PING.set(c, { t: now, s: b.s === "site" ? "site" : "app", m: mm });
+  if (now - PST.t > 5000) { const st = { t: now, site: 0, app: 0, m: new Map() }; for (const [k, v] of PING) { if (now - v.t > 75e3) { PING.delete(k); continue; } if (v.s === "site") st.site++; else st.app++; if (v.m) st.m.set(v.m, (st.m.get(v.m) || 0) + 1); } PST = st; }
+  r.json({ site: PST.site, app: PST.app, mr: mm ? (PST.m.get(mm) || 1) : 0 });
+});
 app.post("/api/auth/exchange", wrap(async (q, r) => { // ilova kodni almashtiradi
   const b = q.body || {}, code = str(b.code, 20).toUpperCase().replace(/[^A-Z0-9]/g, ""), n = str(b.n, 80), uid = str(b.uid, 40);
   if (!/^\d{10,40}$/.test(uid)) return r.status(400).json({ error: "uid" });
@@ -211,7 +247,7 @@ app.post("/api/admin/manga/:id/chapter", adm(1), wrap(async (q, r) => {
   const b = q.body || {}, mid = +q.params.id, cid = Date.now();
   const pages = (Array.isArray(b.pages) ? b.pages : []).slice(0, 2000).map(p => ({ u: str(p.u || p, 500), w: num(p.w), h: num(p.h) }));
   if (!pages.length) return r.status(400).json({ error: "Sahifalar yo'q" });
-  const ch = { id: cid, num: num(b.num), vol: num(b.vol), season: num(b.season), title: str(b.title, 120), at: cid };
+  const ch = { id: cid, num: num(b.num), vol: num(b.vol), season: num(b.season), title: str(b.title, 120), vip: b.vip ? 1 : 0, at: cid };
   const u = await M.updateOne({ _id: mid }, { $push: { chapters: ch } });
   if (!u.matchedCount) return r.status(404).json({ error: "Manga topilmadi" });
   await P.insertOne({ _id: cid, mid, pages }); notifyChapter(await M.findOne({ _id: mid }), ch); r.json({ id: cid });
@@ -224,6 +260,7 @@ app.put("/api/admin/manga/:id/chapter/:cid", adm(1), wrap(async (q, r) => {
   if (b.vol !== undefined) set["chapters.$.vol"] = num(b.vol);
   if (b.season !== undefined) set["chapters.$.season"] = num(b.season);
   if (b.title !== undefined) set["chapters.$.title"] = str(b.title, 120);
+  if (b.vip !== undefined) set["chapters.$.vip"] = b.vip ? 1 : 0;
   if (Object.keys(set).length) { const u = await M.updateOne({ _id: mid, "chapters.id": cid }, { $set: set }); if (!u.matchedCount) return r.status(404).json({ error: "Bob topilmadi" }); }
   if (Array.isArray(b.pages)) {
     const pages = b.pages.slice(0, 2000).map(p => ({ u: str(p.u || p, 500), w: num(p.w), h: num(p.h) }));
@@ -364,7 +401,9 @@ app.post("/api/admin/notify", adm(1), wrap(async (q, r) => {
 }));
 
 // ================= CREATOR SAYT: ko'p saytli tizim =================
-const GCID = process.env.GOOGLE_CLIENT_ID || "830480285485-ibe59dd1ccljb8lee1kscrfcehps11kp.apps.googleusercontent.com";
+const GIDS = (process.env.GOOGLE_CLIENT_ID || "830480285485-ibe59dd1ccljb8lee1kscrfcehps11kp.apps.googleusercontent.com").split(",").map(x => x.trim()).filter(Boolean), GCID = GIDS[0]; // bir nechta ID vergul bilan berilishi mumkin
+const gok = g => !!g.sub && (GIDS.includes(g.aud) || GIDS.includes(g.azp));
+const gbad = g => "Google tekshiruvi o'tmadi (token: " + String(g.aud || g.azp || g.error_description || g.error || "?").slice(0, 14) + "…, server: " + GIDS[0].slice(0, 14) + "…). Render'dagi GOOGLE_CLIENT_ID ni tekshiring.";
 const sauth = (q, r, n) => { const t = verify((q.headers.authorization || "").replace(/^Bearer /, "")); if (!t || !t.u) return r.status(401).json({ error: "Avval Google orqali kiring" }); q.uid = t.u; n(); };
 const findSite = (q, r, n, mine) => S.findOne({ _id: String(q.params.slug).toLowerCase() }).then(s => {
   if (!s) return r.status(404).json({ error: "Sayt topilmadi" });

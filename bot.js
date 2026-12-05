@@ -137,7 +137,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   }
   // ---- fayl qabul qilish (yuborilgan tartibda ketma-ket tayyorlanadi) ----
   async function onFile(id, s, m) {
-    if (s.step != "files") return say(id, s.step == "num" ? "Avval bob raqamini kiriting." : "Avval havola kiriting.");
+    if (s.step != "files") return say(id, s.step == "num" ? "Avval bob raqamini kiriting." : s.step == "vip" ? "Avval bob turini tanlang: «Obuna» yoki «Bepul» (yuqoridagi tugmalar)." : "Avval havola kiriting.");
     let fid, name, size, kind;
     if (m.photo && !s.warnedPhoto) { s.warnedPhoto = 1; say(id, "⚠️ Rasm «foto» sifatida keldi: Telegram uni avtomatik siqadi va sifat tushadi. Eng yaxshi sifat uchun rasmni «Fayl» (Send as File / 📎 → File) qilib yuboring."); }
     if (m.photo) { const pp = m.photo[m.photo.length - 1]; if (pp.height / pp.width > 2.2 || pp.width / pp.height > 2.2) return say(id, "❌ Bu rasm uzun va «foto» sifatida keldi: Telegram uni kichraytirib yuborgan, shuning uchun xira bo'ladi. Iltimos, uni «Fayl» (📎 → File) qilib qayta yuboring."); }
@@ -190,7 +190,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         await Promise.all([worker(), worker(), worker()]); if (fail) throw fail;
         const cid = Date.now();
         await P.insertOne({ _id: cid, mid: s.mg._id, pages: all.map((x, j) => ({ u: urls[j], w: x.w, h: x.h })) });
-        await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: n, vol: 0, season: 0, title: "", at: cid } } });
+        await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: n, vol: 0, season: 0, title: "", vip: s.vip ? 1 : 0, at: cid } } });
         if (notifyChapter) notifyChapter(s.mg, { num: n });
         f.done = true; done.push(n); if (note) edit(id, note.message_id, `✓ ${n}-bob yuklandi (${all.length} bo'lak)`);
       }
@@ -227,7 +227,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       if (fail) throw fail;
       const cid = Date.now();
       await P.insertOne({ _id: cid, mid: s.mg._id, pages: all.map((x, i) => ({ u: urls[i], w: x.w, h: x.h })) });
-      await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: s.num, vol: 0, season: 0, title: "", at: cid } } });
+      await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: s.num, vol: 0, season: 0, title: "", vip: s.vip ? 1 : 0, at: cid } } });
       if (notifyChapter) notifyChapter(s.mg, { num: s.num });
       const link = (SITE ? SITE + "/" : "animanxwa://") + `${s.mg.type.toLowerCase()}/${slug(s.mg.title) || s.mg._id}/${s.num}`;
       await say(id, `${esc(s.mg.title)} ga\n<b>${s.num}-bob yuklandi ✓</b>\nHavola: ${link}`);
@@ -241,9 +241,13 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const n = parseFloat(String(t).replace(",", "."));
     if (!isFinite(n) || n < 0) return say(id, "Raqam kiriting (masalan: 4).");
     if (!s.multi && (s.mg.chapters || []).some(c => c.num == n)) return say(id, `${n}-bob allaqachon mavjud. Boshqa raqam kiriting.`);
-    s.num = n; s.step = "files";
-    if (s.multi) return say(id, `📚 <b>${esc(s.mg.title)}</b> — ko'p bob rejimi: <b>${n}-bobdan</b> boshlanadi.\nEndi PDF fayllarni yuboring (yoki Drive havolalarini): har bir fayl alohida bob bo'ladi (1-fayl → ${n}-bob, 2-fayl → ${n + 1}-bob ...). Tugagach «Saqlash ✓» ni bosing.`);
-    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b>\nEndi PDF yoki rasmlarni yuboring (bir nechta fayl mumkin, yuborilgan tartibda qo'shiladi).\nSifat saqlansin desangiz rasmlarni «Fayl» (document) sifatida yuboring. Telegram orqali bittasi 20 MB gacha; kattasi bo'lsa Google Drive havolasini yuboring («Havolasi bor har kim» ruxsati bilan).`);
+    s.num = n; s.step = "vip";
+    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob${s.multi ? " (va keyingilari)" : ""}</b>\nBob turi qanday bo'lsin?`, [[{ text: "🔒 Obuna", callback_data: "vip:1" }, { text: "🆓 Bepul", callback_data: "vip:0" }]]);
+  }
+  function askFiles(id, s) {
+    const n = s.num, tag = s.vip ? "🔒 Obuna" : "🆓 Bepul";
+    if (s.multi) return say(id, `📚 <b>${esc(s.mg.title)}</b> — ko'p bob rejimi (${tag}): <b>${n}-bobdan</b> boshlanadi.\nEndi PDF fayllarni yuboring (yoki Drive havolalarini): har bir fayl alohida bob bo'ladi (1-fayl → ${n}-bob, 2-fayl → ${n + 1}-bob ...). Tugagach «Saqlash ✓» ni bosing.`);
+    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b> (${tag})\nEndi PDF yoki rasmlarni yuboring (bir nechta fayl mumkin, yuborilgan tartibda qo'shiladi).\nSifat saqlansin desangiz rasmlarni «Fayl» (document) sifatida yuboring. Telegram orqali bittasi 20 MB gacha; kattasi bo'lsa Google Drive havolasini yuboring («Havolasi bor har kim» ruxsati bilan).`);
   }
 
   // ================= OBUNA SOTIB OLISH: chek qabul qilish va admin tasdiqlashi =================
@@ -283,6 +287,18 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
     const m = u.message; if (!m || !m.from || m.chat.type !== "private") return false;
     const id = m.chat.id, text = (m.text || "").trim(), adm = ADMINS.has(String(m.from.id)), t = await TU.findOne({ _id: id });
+    const lm = /^\/start\s+L_([a-f0-9]{16,40})\s*$/i.exec(text); // Telegram orqali kirish (ilovadan)
+    if (lm) {
+      const ACC = db.collection("acc"), ACODE = db.collection("acode"), doc = await ACODE.findOne({ _id: "tg:" + lm[1].toLowerCase() });
+      if (!doc) { await say(id, "Kirish so'rovi eskirgan. Ilovada «Telegram orqali kirish» ni qaytadan bosing."); return true; }
+      const name = [m.from.first_name, m.from.last_name].filter(Boolean).join(" ") || m.from.username || "Foydalanuvchi", sub = "tg" + m.from.id;
+      let pic = ""; // profil rasmi R2 ga ko'chiriladi (Telegram havolasida bot kaliti bor, uni ochib bo'lmaydi)
+      try { if (store) { const ph = await tg("getUserProfilePhotos", { user_id: m.from.id, limit: 1 }), sz = ph.photos && ph.photos[0]; if (sz && sz.length) { const f = await tg("getFile", { file_id: sz[sz.length - 1].file_id }), rr = await fetch("https://api.telegram.org/file/bot" + TOKEN + "/" + f.file_path); if (rr.ok) pic = await store.put("av/" + m.from.id + "-" + Date.now().toString(36) + ".jpg", Buffer.from(await rr.arrayBuffer()), "image/jpeg"); } } } catch (e) { console.error("avatar:", e.message); }
+      await ACC.updateOne({ _id: sub }, { $set: { name, tg: m.from.id, username: m.from.username || "", email: "", at: Date.now(), ...(pic ? { picture: pic } : {}) }, $setOnInsert: { first: Date.now() } }, { upsert: true });
+      await ACODE.updateOne({ _id: doc._id }, { $set: { done: true, sub } });
+      await TU.updateOne({ _id: m.from.id }, { $set: { uid: doc.uid, name, username: m.from.username || "" }, $setOnInsert: { first: Date.now() } }, { upsert: true }); // to'lov uchun ham shu ID ishlaydi
+      await say(id, "✅ Kirish tasdiqlandi, <b>" + esc(name) + "</b>!\nEndi AniManxwa ilovasiga qayting, u o'zi kiradi."); return true;
+    }
     const sm = /^\/start\s+Obuna_(\d{10,40})\s*$/i.exec(text);
     if (sm) { await TU.updateOne({ _id: id }, { $set: { uid: sm[1], name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" "), username: m.from.username || "", st: null, at: Date.now() }, $setOnInsert: { first: Date.now() } }, { upsert: true }); await sendPayInfo(id); return true; }
     if (adm && /^\/tolov\b/i.test(text)) { await TU.updateOne({ _id: id }, { $set: { st: "payimg" }, $setOnInsert: { first: Date.now() } }, { upsert: true }); const c = await payCfg(); await say(id, "💳 To'lov ma'lumotini sozlash: rasm yuboring (karta rasmi), rasm tagiga (izoh) karta raqami va ko'rsatmani yozing. Bekor qilish: /cancel" + (c.caption ? "\n\nHozirgi matn:\n" + esc(c.caption) : "")); return true; }
@@ -379,6 +395,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       if (d == "save") return s.pending ? say(id, "Hali tayyorlanmoqda, kuting...") : save(id, s);
       if (d == "multi") { s.multi = true; s.step = "num"; return say(id, "📚 <b>Ko'p bob rejimi</b>\nBoshlang'ich bob raqamini kiriting (masalan: 1). Yuboradigan har bir PDF alohida bob bo'ladi: birinchi fayl shu raqamdan, keyingilari ketma-ket."); }
       if (d.startsWith("num:")) { s.multi = false; return setNum(id, s, d.slice(4)); }
+      if (d.startsWith("vip:")) { if (s.step != "vip") return; s.vip = d.slice(4) == "1"; s.step = "files"; return askFiles(id, s); }
       return;
     }
     const m = u.message;
@@ -392,7 +409,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (!text) return;
     const dids = [...text.matchAll(DRIVE)].map(x => x[1]);
     if (dids.length) {
-      if (s.step != "files") return say(id, s.step == "num" ? "Avval bob raqamini kiriting." : "Avval havola kiriting.");
+      if (s.step != "files") return say(id, s.step == "num" ? "Avval bob raqamini kiriting." : s.step == "vip" ? "Avval bob turini tanlang: «Obuna» yoki «Bepul» (yuqoridagi tugmalar)." : "Avval havola kiriting.");
       return dids.forEach((d, i) => enqueue(id, s, { mid: m.message_id + i / 100, did: d, name: "Drive fayl", kind: "drive", out: null }));
     }
     const mg = await findManga(text);
