@@ -3,9 +3,10 @@ let store = null;
 try {
   const E = process.env;
   if (E.S3_ENDPOINT && E.S3_BUCKET && E.S3_KEY && E.S3_SECRET && E.CDN_URL) {
-    const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3"), cdn = E.CDN_URL.replace(/\/+$/, "");
+    const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3"), { getSignedUrl } = require("@aws-sdk/s3-request-presigner"), cdn = E.CDN_URL.replace(/\/+$/, "");
     const s3 = new S3Client({ region: "auto", endpoint: E.S3_ENDPOINT, forcePathStyle: true, credentials: { accessKeyId: E.S3_KEY, secretAccessKey: E.S3_SECRET }, requestChecksumCalculation: "WHEN_REQUIRED", responseChecksumValidation: "WHEN_REQUIRED" });
     store = { put: async (key, body, ct) => { await s3.send(new PutObjectCommand({ Bucket: E.S3_BUCKET, Key: key, Body: body, ContentType: ct, CacheControl: "public, max-age=31536000, immutable" })); return cdn + "/" + key; } };
+    store.sign = (key, ct) => getSignedUrl(s3, new PutObjectCommand({ Bucket: E.S3_BUCKET, Key: key, ContentType: ct }), { expiresIn: 900 }); store.pub = k => cdn + "/" + k;
     console.log("R2 ombori ulandi:", cdn);
   }
 } catch (e) { console.error("R2 ulanmadi (Cloudinary ishlayveradi):", e.message); }
@@ -92,6 +93,14 @@ app.post("/api/auth/google", wrap(async (q, r) => { // login.html chaqiradi: Goo
   r.json({ code, hasBd: !!bd });
 }));
 const gout = (a, uid) => ({ token: sign({ g: a._id, bd: a.bd || null, exp: Date.now() + 90 * 864e5 }), uid, user: { name: a.name, email: a.email, picture: a.picture, bd: a.bd || null, bds: a.bds || "" } });
+app.post("/api/auth/web", wrap(async (q, r) => { // sayt (zerion.uz) fikr yozish uchun: faqat ism/pochta/rasm, tug'ilgan sana so'ralmaydi
+  const at = str((q.body || {}).token, 4000); if (!at) return r.status(400).json({ error: "So'rov noto'g'ri" });
+  const g = await (await fetch("https://oauth2.googleapis.com/tokeninfo?access_token=" + encodeURIComponent(at))).json();
+  if ((g.aud !== GCID && g.azp !== GCID) || !g.sub) return r.status(401).json({ error: "Google tekshiruvi o'tmadi" });
+  const u = await (await fetch("https://www.googleapis.com/oauth2/v3/userinfo", { headers: { Authorization: "Bearer " + at } })).json().catch(() => ({}));
+  await G.updateOne({ _id: g.sub }, { $set: { email: str(g.email, 120), name: str(u.name || g.email || "Foydalanuvchi", 80), picture: str(u.picture || "", 400), at: Date.now() }, $setOnInsert: { first: Date.now() } }, { upsert: true });
+  r.json(gout(await G.findOne({ _id: g.sub }), ""));
+}));
 app.post("/api/auth/exchange", wrap(async (q, r) => { // ilova kodni almashtiradi
   const b = q.body || {}, code = str(b.code, 20).toUpperCase().replace(/[^A-Z0-9]/g, ""), n = str(b.n, 80), uid = str(b.uid, 40);
   if (!/^\d{10,40}$/.test(uid)) return r.status(400).json({ error: "uid" });
@@ -241,6 +250,12 @@ app.post("/api/rate/:id", wrap(async (q, r) => {
 // --- baza (Cloudinary): ko'rish 1-darajadan, qo'shish/o'chirish faqat 2-darajadan ---
 app.get("/api/admin/baza", adm(1), wrap(async (q, r) => r.json({ list: await bz(), r2: !!store })));
 const EXT = { "image/webp": "webp", "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "video/mp4": "mp4", "video/webm": "webm" };
+app.post("/api/admin/sign", adm(1), wrap(async (q, r) => { // katta fayllar (reels, PDF) brauzer/ilovadan to'g'ridan-to'g'ri R2 ga yuklanadi, Render orqali o'tmaydi
+  if (!store || !store.sign) return r.status(400).json({ error: "R2 ulanmagan" });
+  const ct = String((q.body || {}).type || "").split(";")[0].trim(), ext = EXT[ct]; if (!ext) return r.status(400).json({ error: "Fayl turi qabul qilinmaydi: " + (ct || "noma'lum") });
+  const key = "u/" + new Date().toISOString().slice(0, 7) + "/" + crypto.randomBytes(8).toString("hex") + "." + ext;
+  r.json({ url: await store.sign(key, ct), pub: store.pub(key) });
+}));
 app.post("/api/admin/up", adm(1), express.raw({ type: () => true, limit: "40mb" }), wrap(async (q, r) => { // ilovadan yuklash: server R2 ga yozadi
   if (!store) return r.status(400).json({ error: "R2 ulanmagan (Render o'zgaruvchilarini tekshiring)" });
   const ct = String(q.headers["content-type"] || "").split(";")[0].trim(), ext = EXT[ct];

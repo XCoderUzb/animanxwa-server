@@ -323,7 +323,53 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     for (const a of ADMINS) tg("copyMessage", { chat_id: a, from_chat_id: id, message_id: t.cm, caption: cap.slice(0, 1000), reply_markup: kb }).catch(e => { console.error("chek:", e.message); say(a, cap, kb.inline_keyboard); });
   }
 
+
+  // ================= REELS: admin botga video yuboradi -> manga tanlaydi -> tayyor =================
+  const RLS = new Map(), RLC = db && db.collection("reels");
+  const rx = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  async function reelFinish(id, st, mid) {
+    RLS.delete(id);
+    const mg = await M.findOne({ _id: mid }, { projection: { title: 1 } }); if (!mg) return say(id, "Manga topilmadi.");
+    await say(id, "⏳ Video R2 ga yuklanmoqda...");
+    try {
+      const f = await tg("getFile", { file_id: st.fid }), r = await fetch("https://api.telegram.org/file/bot" + TOKEN + "/" + f.file_path);
+      if (!r.ok) throw Error("Telegram faylni bermadi (" + r.status + ")");
+      const ct = /webm/.test(st.mime) ? "video/webm" : "video/mp4", buf = Buffer.from(await r.arrayBuffer());
+      const src = await store.put("r/" + Date.now().toString(36) + "-" + crypto.randomBytes(5).toString("hex") + (ct == "video/webm" ? ".webm" : ".mp4"), buf, ct);
+      const lines = String(st.cap || "").split("\n").map(x => x.trim()).filter(Boolean);
+      await RLC.insertOne({ _id: crypto.randomBytes(6).toString("hex"), mid, src, title: (lines[0] || "").slice(0, 100), text: lines.slice(1).join(" ").slice(0, 300), likes: 0, views: 0, at: Date.now() });
+      await say(id, `✅ Reels qo'shildi: <b>${esc(mg.title)}</b>`);
+    } catch (e) { console.error("reel:", e.message); await say(id, "❌ Xato: " + esc(e.message)); }
+  }
+  async function reelHandle(u) {
+    if (!store || !RLC) return false;
+    if (u.callback_query) {
+      const q = u.callback_query, data = q.data || "", id = q.message && q.message.chat.id;
+      if (!/^rl:/.test(data) || !id) return false;
+      tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {});
+      if (!ADMINS.has(String(q.from.id))) return true;
+      const st = RLS.get(id); if (!st) { await say(id, "Sessiya tugagan, videoni qayta yuboring."); return true; }
+      if (data == "rl:x") { RLS.delete(id); await say(id, "Bekor qilindi."); return true; }
+      await reelFinish(id, st, +data.slice(3)); return true;
+    }
+    const m = u.message; if (!m || m.chat.type !== "private" || !m.from || !ADMINS.has(String(m.from.id))) return false;
+    const id = m.chat.id, text = (m.text || "").trim(), vid = m.video || (m.document && /^video\//.test(m.document.mime_type || "") ? m.document : null);
+    if (vid && !SS.has(id)) {
+      if ((vid.file_size || 0) > 20 * 1024 * 1024) { await say(id, "❌ Telegram botlarga 20 MB dan katta faylni yuklab olishga ruxsat bermaydi. Kattaroq video uchun ilovadagi «＋ Reels» yoki zerion.uz/admin.html dan foydalaning."); return true; }
+      RLS.set(id, { fid: vid.file_id, mime: vid.mime_type || "video/mp4", cap: m.caption || "" });
+      await say(id, "🎬 Video qabul qilindi. Qaysi manga uchun? Nomini yozing (bekor qilish: /cancel).\nVideo izohining birinchi qatori sarlavha bo'ladi."); return true;
+    }
+    const st = RLS.get(id); if (!st) return false;
+    if (/^\/cancel/i.test(text)) { RLS.delete(id); await say(id, "Bekor qilindi."); return true; }
+    if (!text || text.startsWith("/")) return false;
+    const l = await M.find({ title: { $regex: rx(text), $options: "i" } }, { projection: { title: 1, type: 1 } }).limit(8).toArray();
+    if (!l.length) { await say(id, "Bunday manga topilmadi. Nomini boshqacha yozing yoki /cancel."); return true; }
+    if (l.length == 1) { await reelFinish(id, st, l[0]._id); return true; }
+    await say(id, "Qaysi biri?", [...l.map(x => [{ text: `${x.title} (${x.type})`, callback_data: "rl:" + x._id }]), [{ text: "Bekor qilish", callback_data: "rl:x" }]]); return true;
+  }
+
   async function handle(u) {
+    if (await reelHandle(u).catch(e => (console.error("reel:", e), false))) return;
     if (await payHandle(u).catch(e => (console.error("pay:", e), false))) return;
     if (u.callback_query) {
       const q = u.callback_query; tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {});
