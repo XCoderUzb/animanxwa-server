@@ -357,6 +357,25 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       await say(id, `✅ Reels qo'shildi: <b>${esc(mg.title)}</b>`);
     } catch (e) { console.error("reel:", e.message); await say(id, "❌ Xato: " + esc(e.message)); }
   }
+  async function reelLink(u) { // foydalanuvchi zerion.uz/reels/<id> havolasini yuborsa, bot videoni yuboradi
+    const m = u.message; if (!m || !m.text || !m.chat || m.chat.type !== "private" || !RLC) return false;
+    const x = /\/reels\/([a-f0-9]{6,20})/i.exec(m.text); if (!x) return false;
+    const id = m.chat.id, rl = await RLC.findOne({ _id: x[1].toLowerCase(), status: { $ne: "pending" } });
+    if (!rl) { await say(id, "Bu reels topilmadi yoki o'chirilgan."); return true; }
+    const mg = await M.findOne({ _id: rl.mid }, { projection: { title: 1, type: 1, age: 1 } });
+    if (mg && mg.age >= 18 && !ADMINS.has(String(m.from.id))) { await say(id, "Bu video faqat 18+ foydalanuvchilar uchun. Ilovada ko'ring."); return true; }
+    const sl = String((mg && mg.title) || "").toLowerCase().replace(/[ʻ'’‘`]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    const cap = ("🎬 " + ((mg && mg.title) || "") + (rl.title ? " — " + rl.title : "") + (mg ? "\n📖 O'qish: " + SITEBASE + "/" + String(mg.type || "manga").toLowerCase() + "/" + sl + "/" : "")).slice(0, 1000);
+    try {
+      let size = 0; try { size = +((await fetch(rl.src, { method: "HEAD" })).headers.get("content-length") || 0); } catch (e) { }
+      if (size && size <= 20 * 1024 * 1024) { await tg("sendVideo", { chat_id: id, video: rl.src, caption: cap, supports_streaming: true }); }
+      else if (size && size <= 49 * 1024 * 1024) {
+        const buf = Buffer.from(await (await fetch(rl.src)).arrayBuffer()), fd = new FormData(); fd.append("chat_id", String(id)); fd.append("caption", cap); fd.append("supports_streaming", "true"); fd.append("video", new Blob([buf], { type: "video/mp4" }), "reels.mp4");
+        const r = await fetch("https://api.telegram.org/bot" + TOKEN + "/sendVideo", { method: "POST", body: fd }); if (!r.ok) throw Error("Telegram: " + r.status);
+      } else await say(id, cap + "\n\nVideo juda katta, Telegram'ga yuborib bo'lmadi: " + esc(rl.src));
+    } catch (e) { console.error("reelLink:", e.message); await say(id, cap + "\n\n" + esc(rl.src)); }
+    return true;
+  }
   async function reelHandle(u) {
     if (!store || !RLC) return false;
     if (u.callback_query) {
@@ -385,6 +404,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   }
 
   async function handle(u) {
+    if (await reelLink(u).catch(e => (console.error("reelLink:", e), false))) return;
     if (await reelHandle(u).catch(e => (console.error("reel:", e), false))) return;
     if (await payHandle(u).catch(e => (console.error("pay:", e), false))) return;
     if (u.callback_query) {

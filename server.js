@@ -32,7 +32,8 @@ const list = (a, n) => (Array.isArray(a) ? a : []).slice(0, 30).map(x => str(x, 
 const clean = b => ({ title: str(b.title, 120), desc: str(b.desc, 4000), author: str(b.author, 120), studio: str(b.studio, 120), year: num(b.year),
   type: ["Manga", "Manhwa", "Manhua", "Novella"].includes(b.type) ? b.type : "Manga", status: b.status == "Tugallangan" ? "Tugallangan" : "Ongoing",
   pay: b.pay == "Obuna" ? "Obuna" : "Bepul", vols: num(b.vols), seasons: num(b.seasons), genres: list(b.genres, 40), tags: list(b.tags, 40), cover: str(b.cover, 300000),
-  ...(b.age === undefined ? {} : { age: [0, 6, 12, 13, 16, 18].includes(+b.age) ? +b.age : 0 }) }); // yosh chegarasi (eski ilovalar yubormasa, o'zgarmaydi)
+  ...(b.age === undefined ? {} : { age: [0, 6, 12, 13, 16, 18].includes(+b.age) ? +b.age : 0 }),
+  ...(b.titleEn === undefined ? {} : { titleEn: str(b.titleEn, 150) }), ...(b.titleRu === undefined ? {} : { titleRu: str(b.titleRu, 150) }) }); // yosh chegarasi (eski ilovalar yubormasa, o'zgarmaydi)
 const nextId = async () => (await C.findOneAndUpdate({ _id: "mid" }, { $inc: { n: 1 } }, { upsert: true, returnDocument: "after" })).n;
 const bz = async () => ((await C.findOne({ _id: "baza" })) || { list: [] }).list;
 const fails = new Map();
@@ -181,34 +182,39 @@ app.put("/api/auth/data", wrap(async (q, r) => { // saqlanganlar, o'qilgan bobla
 // ================= FIKRLAR (komentlar): manga ostida (c=0) va har bir bob oxirida =================
 const cmtRate = new Map(); // akkaunt -> vaqtlar (spamga qarshi)
 const mgOK = async (q, mid) => { const mg = await M.findOne({ _id: mid }, { projection: { age: 1, chapters: 1 } }); if (!mg) return { e: [404, "Manga topilmadi"] }; if (mg.age >= 18 && !(viewer(q) >= 18)) return { e: [403, "Bu manga 18+"] }; return { mg }; };
+const cmap = (x, t, cn) => ({ id: x._id, name: x.name, pic: x.pic || "", text: x.text, at: x.at, mine: !!(t && t.g && t.g === x.g), rc: cn ? (cn.get(x._id) || 0) : 0, p: x.p || "" });
 app.get("/api/comments", wrap(async (q, r) => {
-  const rid = String(q.query.r || ""), before = +q.query.before || Date.now() + 1e3; let mid = +q.query.m, cid = +q.query.c || 0, filter;
+  const rid = String(q.query.r || ""), before = +q.query.before || Date.now() + 1e3, par = String(q.query.p || ""); let mid = +q.query.m, cid = +q.query.c || 0, filter;
   if (rid) { const rl = await RL.findOne({ _id: rid }, { projection: { mid: 1 } }); if (!rl) return r.status(404).json({ error: "Reels topilmadi" }); mid = rl.mid; filter = { r: rid }; } else filter = { m: mid, c: cid, r: { $exists: false } };
   const ok = await mgOK(q, mid); if (ok.e) return r.status(ok.e[0]).json({ error: ok.e[1] });
-  const t = gsess(q), l = await CM.find({ ...filter, at: { $lt: before } }).sort({ at: -1 }).limit(21).toArray();
-  r.set("Cache-Control", "private, no-cache").json({ more: l.length > 20, list: l.slice(0, 20).map(x => ({ id: x._id, name: x.name, pic: x.pic || "", text: x.text, at: x.at, mine: !!(t && t.g && t.g === x.g) })) });
+  const t = gsess(q); r.set("Cache-Control", "private, no-cache");
+  if (par) { const rp = await CM.find({ ...filter, p: par }).sort({ at: 1 }).limit(100).toArray(); return r.json({ more: false, list: rp.map(x => cmap(x, t)) }); }
+  const l = await CM.find({ ...filter, p: { $exists: false }, at: { $lt: before } }).sort({ at: -1 }).limit(21).toArray(), top = l.slice(0, 20);
+  const cn = new Map((await CM.aggregate([{ $match: { p: { $in: top.map(x => x._id) } } }, { $group: { _id: "$p", n: { $sum: 1 } } }]).toArray()).map(x => [x._id, x.n]));
+  r.json({ more: l.length > 20, list: top.map(x => cmap(x, t, cn)) });
 }));
 app.post("/api/comments", wrap(async (q, r) => {
   const t = gsess(q); if (!t || !t.g) return r.status(401).json({ error: "Fikr yozish uchun akkauntga kiring", need: "login" });
-  const b = q.body || {}, rid = String(b.r || ""), text = str(b.text, 600).replace(/\s+\n/g, "\n").trim(); let mid = +b.m, cid = +b.c || 0;
+  const b = q.body || {}, rid = String(b.r || ""), text = str(b.text, 600).replace(/\s+\n/g, "\n").trim(); let mid = +b.m, cid = +b.c || 0, par = String(b.p || "");
   if (text.length < 2) return r.status(400).json({ error: "Fikr juda qisqa" });
   if (rid) { const rl = await RL.findOne({ _id: rid }, { projection: { mid: 1 } }); if (!rl) return r.status(404).json({ error: "Reels topilmadi" }); mid = rl.mid; cid = 0; }
   const ok = await mgOK(q, mid); if (ok.e) return r.status(ok.e[0]).json({ error: ok.e[1] });
   if (cid && !(ok.mg.chapters || []).some(x => x.id === cid)) return r.status(404).json({ error: "Bob topilmadi" });
+  if (par) { const pc = await CM.findOne({ _id: par }); if (!pc || (rid ? pc.r !== rid : (pc.m !== mid || pc.c !== cid || pc.r))) return r.status(404).json({ error: "Javob beriladigan fikr topilmadi" }); par = pc.p || pc._id; } // javob faqat bir pog'ona
   const now = Date.now(), h = (cmtRate.get(t.g) || []).filter(x => now - x < 864e5);
   if (h.filter(x => now - x < 6e4).length >= 3 || h.length >= 60) return r.status(429).json({ error: "Juda tez-tez yozyapsiz, biroz kuting" });
   const a = await G.findOne({ _id: t.g }); if (!a) return r.status(401).json({ error: "Akkaunt topilmadi", need: "login" });
   const key = rid ? { r: rid } : { m: mid, c: cid };
   if (await CM.findOne({ g: t.g, ...key, text, at: { $gt: now - 3e5 } })) return r.status(400).json({ error: "Bu fikr allaqachon yuborilgan" });
   h.push(now); cmtRate.set(t.g, h);
-  const doc = { _id: crypto.randomBytes(8).toString("hex"), m: rid ? 0 : mid, c: rid ? 0 : cid, ...(rid ? { r: rid } : {}), g: t.g, name: str(a.name || "Foydalanuvchi", 40), pic: str(a.picture || "", 300), text, at: now };
-  await CM.insertOne(doc); r.json({ id: doc._id, name: doc.name, pic: doc.pic, text, at: now, mine: true });
+  const doc = { _id: crypto.randomBytes(8).toString("hex"), m: rid ? 0 : mid, c: rid ? 0 : cid, ...(rid ? { r: rid } : {}), ...(par ? { p: par } : {}), g: t.g, name: str(a.name || "Foydalanuvchi", 40), pic: str(a.picture || "", 300), text, at: now };
+  await CM.insertOne(doc); r.json(cmap(doc, t));
 }));
 app.delete("/api/comments/:id", wrap(async (q, r) => { // o'zining fikrini yoki admin istalganini o'chiradi
   const x = await CM.findOne({ _id: String(q.params.id) }); if (!x) return r.json({ ok: 1 });
   const a = verify((q.headers.authorization || "").replace(/^Bearer /, "")), t = gsess(q);
   if (!((a && a.lvl >= 1) || (t && t.g && t.g === x.g))) return r.status(403).json({ error: "Ruxsat yo'q" });
-  await CM.deleteOne({ _id: x._id }); r.json({ ok: 1 });
+  await CM.deleteOne({ _id: x._id }); if (!x.p) await CM.deleteMany({ p: x._id }); r.json({ ok: 1 });
 }));
 
 // ================= REELS (qisqa videolar): har biri biror mangaga bog'langan =================
@@ -245,6 +251,21 @@ app.get("/api/admin/reels/pending", adm(1), wrap(async (q, r) => {
   r.json({ list: l.map(x => ({ id: x._id, mid: x.mid, mt: ms.get(x.mid) || "", src: x.src, title: x.title, text: x.text, by: x.byname || "", at: x.at })) });
 }));
 app.post("/api/admin/reel/:id/ok", adm(1), wrap(async (q, r) => { await RL.updateOne({ _id: String(q.params.id) }, { $set: { status: "ok", at: Date.now() } }); r.json({ ok: 1 }); }));
+app.get("/api/reel/:id", wrap(async (q, r) => { // ulashilgan havola (zerion.uz/reels/<id>) va bot uchun
+  const x = await RL.findOne({ _id: String(q.params.id) }); if (!x || x.status === "pending") return r.status(404).json({ error: "Reels topilmadi" });
+  const m = await M.findOne({ _id: x.mid }, { projection: { title: 1, type: 1, cover: 1, age: 1 } }); if (!m) return r.status(404).json({ error: "Reels topilmadi" });
+  if (m.age >= 18 && !(viewer(q) >= 18)) return r.status(403).json({ error: "Bu video 18+ foydalanuvchilar uchun" });
+  r.json({ id: x._id, mid: x.mid, src: x.src, title: x.title || "", text: x.text || "", likes: x.likes || 0, views: x.views || 0, mt: m.title, mty: m.type, cv: /^https:\/\//.test(m.cover || "") ? m.cover : "" });
+}));
+app.get("/api/admin/reels", adm(1), wrap(async (q, r) => { // barcha reelslar (tahrirlash uchun)
+  const l = await RL.find({}).sort({ at: -1 }).skip(+q.query.skip || 0).limit(30).toArray(), ms = new Map((await M.find({ _id: { $in: l.map(x => x.mid) } }, { projection: { title: 1 } }).toArray()).map(m => [m._id, m.title]));
+  r.json({ list: l.map(x => ({ id: x._id, mid: x.mid, mt: ms.get(x.mid) || "?", src: x.src, title: x.title || "", text: x.text || "", status: x.status || "ok", by: x.byname || "", likes: x.likes || 0, views: x.views || 0, at: x.at })) });
+}));
+app.put("/api/admin/reel/:id", adm(1), wrap(async (q, r) => {
+  const b = q.body || {}, set = {}; if (b.title !== undefined) set.title = str(b.title, 100); if (b.text !== undefined) set.text = str(b.text, 300);
+  if (b.mid !== undefined) { if (!(await M.findOne({ _id: +b.mid }, { projection: { _id: 1 } }))) return r.status(404).json({ error: "Manga topilmadi" }); set.mid = +b.mid; }
+  await RL.updateOne({ _id: String(q.params.id) }, { $set: set }); r.json({ ok: 1 });
+}));
 app.post("/api/reel/:id/view", wrap(async (q, r) => { await RL.updateOne({ _id: String(q.params.id) }, { $inc: { views: 1 } }); r.json({ ok: 1 }); }));
 app.post("/api/reel/:id/like", wrap(async (q, r) => { await RL.updateOne({ _id: String(q.params.id) }, { $inc: { likes: (q.body || {}).on === false ? -1 : 1 } }); r.json({ ok: 1 }); }));
 app.post("/api/admin/reel", adm(1), wrap(async (q, r) => {
