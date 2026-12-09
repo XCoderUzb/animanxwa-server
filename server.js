@@ -218,6 +218,7 @@ app.delete("/api/comments/:id", wrap(async (q, r) => { // o'zining fikrini yoki 
 }));
 
 // ================= REELS (qisqa videolar): har biri biror mangaga bog'langan =================
+app.get("/api/v", (q, r) => r.json({ build: "2026-12-09", reels: true, replies: true })); // server yangilanganini tekshirish uchun
 app.get("/api/reels", wrap(async (q, r) => { // tasodifiy tartib; ko'rilganlar (ex) qayta chiqmaydi
   const ex = String(q.query.ex || "").split(",").filter(x => /^[a-f0-9]{6,20}$/.test(x)).slice(0, 300);
   const l = await RL.aggregate([{ $match: { status: { $ne: "pending" }, _id: { $nin: ex } } }, { $sample: { size: 30 } }]).toArray();
