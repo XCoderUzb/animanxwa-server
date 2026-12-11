@@ -1,7 +1,10 @@
 // Telegram bot: manga boblarini yuklash. Webhook orqali, Render'dagi shu xizmatning ichida ishlaydi.
 const fs = require("fs"), os = require("os"), path = require("path"), crypto = require("crypto"), sharp = require("sharp");
 const { Readable } = require("stream"), { pipeline } = require("stream/promises");
-sharp.cache(false); sharp.concurrency(1);
+const { TelegramClient } = require("telegram");
+const { StringSession } = require("telegram/sessions");
+sharp.cache(false);
+sharp.concurrency(1);
 
 module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const TOKEN = process.env.BOT_TOKEN;
@@ -9,7 +12,8 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const ADMINS = new Set([...(process.env.TG_ADMINS || "").split(","), "7797502113"].map(s => s.trim()).filter(Boolean));
   const SITE = (process.env.SITE_URL || "").replace(/\/+$/, "");
   const SECRET = crypto.createHash("sha256").update("tg" + TOKEN).digest("hex").slice(0, 32);
-  const API = "https://api.telegram.org/bot" + TOKEN, MAXW = +process.env.MAXW || 1600, WQ = Math.min(100, Math.max(80, +process.env.WEBP_Q || 93)), MAXB = 1.6e6, PDFPX = +process.env.PDF_MAXPX || 16e6, CUT = 1500, LIMIT = 20 * 1024 * 1024;
+  const HAS_MT = Boolean(process.env.TG_API_ID && process.env.TG_API_HASH);
+  const API = "https://api.telegram.org/bot" + TOKEN, MAXW = +process.env.MAXW || 1600, WQ = Math.min(100, Math.max(80, +process.env.WEBP_Q || 93)), MAXB = 1.6e6, PDFPX = +process.env.PDF_MAXPX || 16e6, CUT = 1500, LIMIT = (HAS_MT ? 500 : 20) * 1024 * 1024;
   const SS = new Map();
 
   const tg = async (m, b) => {
@@ -23,7 +27,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const esc = s => String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
   const slug = t => String(t).toLowerCase().replace(/[ʻ'’‘`]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   const SAVEKB = [[{ text: "Saqlash ✓", callback_data: "save" }, { text: "Bekor ✕", callback_data: "cancel" }]];
-
   const fresh = () => ({ step: "link", files: [], errs: [], q: Promise.resolve(), pending: 0, busy: false, dir: null, mg: null, num: null, t: null });
   const sess = id => { let s = SS.get(id); if (!s) SS.set(id, s = fresh()); return s; };
   const wipe = s => { clearTimeout(s.t); if (s.dir) fs.rm(s.dir, { recursive: true, force: true }, () => {}); };
@@ -36,24 +39,47 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   process.on("unhandledRejection", e => { console.error("unhandledRejection:", e); tell("⚠️ Server xatosi: " + esc(e && e.message || e)); });
   process.on("uncaughtException", e => { console.error("uncaughtException:", e); tell("⚠️ Server xatosi: " + esc(e && e.message || e)); });
 
-  // ---- havoladan manga topish: .../manhwa/nom/4, animanxwa://manhwa/nom, ?t=manhwa&s=nom ----
-  async function findManga(text) {
-    let type, s, m = text.match(/(manga|manhwa|manhua|novella)\/([^\/\s?#]+)/i);
-    if (m) { type = m[1].toLowerCase(); s = m[2]; }
-    else { const a = text.match(/[?&]t=(manga|manhwa|manhua|novella)/i), b = text.match(/[?&]s=([^&\s#]+)/); if (a && b) { type = a[1].toLowerCase(); s = b[1]; } }
-    if (!s) return null;
-    try { s = decodeURIComponent(s).toLowerCase(); } catch (e) { s = s.toLowerCase(); }
-    const all = await M.find({}).toArray();
-    return all.find(x => x.type.toLowerCase() == type && slug(x.title) == s) || all.find(x => slug(x.title) == s) || all.find(x => String(x._id) == s) || null;
+  // ---- MTProto (20 MB dan katta fayllarni RAMni to'ldirmasdan diskka oqim bilan yuklash) ----
+  let mtClient = null, mtInit = null;
+  async function getMT() {
+    if (mtClient) return mtClient;
+    if (mtInit) return mtInit;
+    mtInit = (async () => {
+      const apiId = +process.env.TG_API_ID, apiHash = process.env.TG_API_HASH;
+      if (!apiId || !apiHash) throw Error("TG_API_ID yoki TG_API_HASH kiritilmagan");
+      const c = new TelegramClient(new StringSession(""), apiId, apiHash, { connectionRetries: 3 });
+      await c.start({ botAuthToken: TOKEN });
+      mtClient = c;
+      return c;
+    })();
+    try { return await mtInit; } finally { mtInit = null; }
   }
-  const info = mg => {
-    const ns = (mg.chapters || []).map(c => c.num).sort((a, b) => a - b), next = ns.length ? Math.floor(ns[ns.length - 1]) + 1 : 1;
-    return { next, text: `${esc(mg.type)} topildi: <b>${esc(mg.title)}</b> ✓\nMavjud boblar: ${ns.length ? ns.join(", ") : "yo'q"}\n\nYangi bob raqamini kiriting (masalan: ${next}):` };
+
+  async function dlToFile(f, dest) {
+    if (!f.size || f.size <= 20 * 1024 * 1024) {
+      const info = await tg("getFile", { file_id: f.fid });
+      const r = await fetch("https://api.telegram.org/file/bot" + TOKEN + "/" + info.file_path);
+      if (!r.ok) throw Error("faylni yuklab bo'lmadi");
+      return pipeline(Readable.fromWeb(r.body), fs.createWriteStream(dest));
+    }
+    const c = await getMT();
+    const msgs = await c.getMessages(f.chat, { ids: [f.mid] });
+    const msg = msgs && msgs[0];
+    if (!msg || !msg.media) throw Error("Katta fayl topilmadi (xabarni qayta yuboring)");
+    const ws = fs.createWriteStream(dest);
+    let last = 0;
+    try {
+      for await (const chunk of c.iterDownload({ file: msg.media, requestSize: 512 * 1024 })) {
+        if (!ws.write(chunk)) await new Promise(res => ws.once("drain", res));
+        if (Date.now() - last > 3000) {
+          last = Date.now();
+          note(f, `⬇️ «${esc(f.name)}»: yuklanmoqda ${(ws.bytesWritten / 1048576).toFixed(1)} / ${(f.size / 1048576).toFixed(1)} MB`); } } } finally { await new Promise(res => ws.end(res)); } }  // ---- havoladan manga topish: .../manhwa/nom/4, animanxwa://manhwa/nom, ?t=manhwa&s=nom ---- async function findManga(text) { let type, s, m = text.match(/(manga\vert{}manhwa\vert{}manhua\vert{}novella)\/([^\/\s?#]+)/i); if (m) { type = m[1].toLowerCase(); s = m[2]; } else { const a = text.match(/[?&]t=(manga\vert{}manhwa\vert{}manhua\vert{}novella)/i), b = text.match(/[?&]s=([^&\s#]+)/); if (a && b) { type = a[1].toLowerCase(); s = b[1]; } } if (!s) return null; try { s = decodeURIComponent(s).toLowerCase(); } catch (e) { s = s.toLowerCase(); } const all = await M.find({}).toArray(); return all.find(x => x.type.toLowerCase() == type && slug(x.title) == s) \vert{}\vert{} all.find(x => slug(x.title) == s) \vert{}\vert{} all.find(x => String(x._id) == s) \vert{}\vert{} null; } const info = mg => { const ns = (mg.chapters \vert{}\vert{} []).map(c => c.num).sort((a, b) => a - b), next = ns.length ? Math.floor(ns[ns.length - 1]) + 1 : 1; return { next, text: `${esc(mg.type)} topildi: <b>${esc(mg.title)}</b> ✓\nMavjud boblar:${ns.length ? ns.join(", ") : "yo'q"}\n\nYangi bob raqamini kiriting (masalan: ${next}):` };
   };
 
   // ---- rasmni tayyorlash: kichik rasmlar o'zgarishsiz (kattalashtirilmaydi), 1600 px dan kengi kichraytiriladi; yuqori sifatli WebP ----
   async function cutAt(base, tw, y, e) {
-    const hb = Math.min(240, e - y - 500); if (hb <= 0) return e;
+    const hb = Math.min(240, e - y - 500);
+    if (hb <= 0) return e;
     const { data, info: n } = await base().extract({ left: 0, top: e - hb, width: tw, height: hb }).flatten({ background: "#ffffff" }).greyscale().raw().toBuffer({ resolveWithObject: true });
     for (let r = hb - 1; r >= 0; r--) {
       let lo = 255, hi = 0;
@@ -69,72 +95,24 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const base = () => { const x = sharp(src, { failOn: "none" }).rotate(); return tw < sw ? x.resize({ width: tw, height: th, fit: "fill", kernel: "lanczos3" }) : x; }; // kichraytirish kerak bo'lmasa, qayta o'lchamlanmaydi
     const out = []; let y = 0;
     while (y < th) {
-      let e = Math.min(th, y + (cut ? CUT : 15000)); if (e < th) e = await cutAt(base, tw, y, e);
+      let e = Math.min(th, y + (cut ? CUT : 15000));
+      if (e < th) e = await cutAt(base, tw, y, e);
       const h = e - y; let b;
       for (const q of [WQ, WQ - 5, WQ - 10, WQ - 18]) { b = await base().extract({ left: 0, top: y, width: tw, height: h }).webp({ quality: q, effort: 4, smartSubsample: true }).toBuffer(); if (b.length < MAXB) break; } // smartSubsample: chiziq va matn atrofida rang yoyilmaydi
       out.push({ buf: b, w: tw, h }); y = e;
     }
     return out;
   }
-  async function dl(fid) {
-    const f = await tg("getFile", { file_id: fid }), r = await fetch("https://api.telegram.org/file/bot" + TOKEN + "/" + f.file_path);
-    if (!r.ok) throw Error("faylni yuklab bo'lmadi");
-    return Buffer.from(await r.arrayBuffer());
-  }
+
   const DRIVE = /drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?[^\s]*?id=)([\w-]{20,})/gi;
   async function driveGet(did, dest, f) { // Google Drive (Havolasi bor har kim) dan yuklab olish, 20 MB cheklovi yo'q
-    let url = `https://drive.usercontent.google.com/download?id=${did}&export=download&confirm=t`;
-    const iv = setInterval(() => { try { note(f, `⬇️ «${esc(f.name)}»: Drive'dan yuklanmoqda: ${(fs.statSync(dest).size / 1048576).toFixed(1)} MB`); } catch (e) {} }, 3000);
-    try {
-      for (let t = 0; t < 3; t++) {
-        const r = await fetch(url, { redirect: "follow" });
-        if (!r.ok) throw Error("Drive xatosi " + r.status);
-        if (!/text\/html/i.test(r.headers.get("content-type") || "")) return await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(dest));
-        const h = await r.text(), q = [...h.matchAll(/name="(id|export|confirm|uuid|authuser)" value="([^"]*)"/g)];
-        if (!q.length) throw Error("Drive fayl ochiq emas yoki limit tugagan: «Havolasi bor har kim» ruxsatini bering");
-        url = "https://drive.usercontent.google.com/download?" + q.map(m => m[1] + "=" + encodeURIComponent(m[2])).join("&");
-      }
-      throw Error("Drive'dan yuklab bo'lmadi");
-    } finally { clearInterval(iv); }
-  }
-  function estScale(file) { // PDF sahifa o'lchamiga qarab render masshtabi (juda uzun sahifalar uchun ham)
-    const fd = fs.openSync(file, "r"), b = Buffer.alloc(4 << 20); let w = 0, h = 0, pos = 0, tail = "";
-    try {
-      for (;;) {
-        const n = fs.readSync(fd, b, 0, b.length, pos); if (!n) break; pos += n;
-        const t = tail + b.toString("latin1", 0, n);
-        for (const m of t.matchAll(/\/MediaBox\s*\[\s*([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s*\]/g)) { w = Math.max(w, m[3] - m[1]); h = Math.max(h, m[4] - m[2]); }
-        tail = t.slice(-200);
-      }
-    } finally { fs.closeSync(fd); }
-    if (!(w > 0 && h > 0)) return 1.5;
-    return Math.max(0.2, Math.min(MAXW / w, 3, Math.sqrt(PDFPX / (w * h)), 30000 / h));
-  }
-  async function prep(s, f) {
-    s.dir = s.dir || fs.mkdtempSync(path.join(os.tmpdir(), "ax-"));
-    const cut = s.mg.type != "Manga", nm = esc(f.name); f.out = []; // Manga turida sahifalar kesilmaydi
-    const add = async png => { for (const x of await slices(png, cut)) { const p = path.join(s.dir, `${f.mid}-${f.out.length}.webp`); fs.writeFileSync(p, x.buf); f.out.push({ p, w: x.w, h: x.h, size: x.buf.length }); } };
-    const file = path.join(s.dir, f.mid + ".src");
-    note(f, `⬇️ «${nm}»: yuklab olinmoqda...`, true);
-    if (f.kind == "drive") await driveGet(f.did, file, f); else fs.writeFileSync(file, await dl(f.fid));
+    let url = `https://drive.usercontent.google.com/download?id=${did}&export=download&confirm=t`; const iv = setInterval(() => { try { note(f, `⬇️ «${esc(f.name)}»: Drive'dan yuklanmoqda: ${(fs.statSync(dest).size / 1048576).toFixed(1)} MB`); } catch (e) {} }, 3000); try { for (let t = 0; t < 3; t++) { const r = await fetch(url, { redirect: "follow" }); if (!r.ok) throw Error("Drive xatosi " + r.status); if (!/text\/html/i.test(r.headers.get("content-type") \vert{}\vert{} "")) return await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(dest)); const h = await r.text(), q = [...h.matchAll(/name="(id\vert{}export\vert{}confirm\vert{}uuid\vert{}authuser)" value="([^"]*)"/g)]; if (!q.length) throw Error("Drive fayl ochiq emas yoki limit tugagan: «Havolasi bor har kim» ruxsatini bering"); url = "https://drive.usercontent.google.com/download?" + q.map(m => m[1] + "=" + encodeURIComponent(m[2])).join("&"); } throw Error("Drive'dan yuklab bo'lmadi"); } finally { clearInterval(iv); } } function estScale(file) { // PDF sahifa o'lchamiga qarab render masshtabi (juda uzun sahifalar uchun ham) const fd = fs.openSync(file, "r"), b = Buffer.alloc(4 << 20); let w = 0, h = 0, pos = 0, tail = ""; try { for (;;) { const n = fs.readSync(fd, b, 0, b.length, pos); if (!n) break; pos += n; const t = tail + b.toString("latin1", 0, n); for (const m of t.matchAll(/\/MediaBox\s*\[\s*([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s*\]/g)) { w = Math.max(w, m[3] - m[1]); h = Math.max(h, m[4] - m[2]); } tail = t.slice(-200); } } finally { fs.closeSync(fd); } if (!(w > 0 && h > 0)) return 1.5; return Math.max(0.2, Math.min(MAXW / w, 3, Math.sqrt(PDFPX / (w * h)), 30000 / h)); } async function prep(s, f) { s.dir = s.dir \vert{}\vert{} fs.mkdtempSync(path.join(os.tmpdir(), "ax-")); const cut = s.mg.type != "Manga", nm = esc(f.name); f.out = []; // Manga turida sahifalar kesilmaydi const add = async png => { for (const x of await slices(png, cut)) { const p = path.join(s.dir, `${f.mid}-${f.out.length}.webp`); fs.writeFileSync(p, x.buf); f.out.push({ p, w: x.w, h: x.h, size: x.buf.length }); } }; const file = path.join(s.dir, f.mid + ".src"); note(f, `⬇️ «${nm}»: yuklab olinmoqda...`, true);
+    if (f.kind == "drive") await driveGet(f.did, file, f);
+    else await dlToFile(f, file);
     const fd = fs.openSync(file, "r"), hd = Buffer.alloc(5); fs.readSync(fd, hd, 0, 5, 0); fs.closeSync(fd);
-    note(f, `✅ «${nm}»: yuklab olindi (${(fs.statSync(file).size / 1048576).toFixed(1)} MB). Ochilmoqda...`, true);
-    if (hd.toString("latin1") != "%PDF-") {
-      if (hd[0] == 0x50 && hd[1] == 0x4b) throw Error("ZIP qo'llab-quvvatlanmaydi");
-      await add(fs.readFileSync(file)); fs.rmSync(file, { force: true });
-    } else {
-      const pf = file + ".pdf"; fs.renameSync(file, pf);
-      const { pdf } = await import("pdf-to-img"); let sc = estScale(pf);
-      for (let t = 0; ; t++) {
-        const doc = await pdf(pf, { scale: sc }); let pg = 0;
-        try { for await (const png of doc) { await add(png); pg++; note(f, `⚙️ «${nm}»: sahifa ${pg}/${doc.length || "?"} tayyorlandi (${f.out.length} bo'lak)`); } break; }
-        catch (e) { if (t >= 4 || !/too big|invalid value|size/i.test(e.message)) throw e; f.out = []; sc = Math.max(0.2, sc * 0.7); note(f, `⚙️ «${nm}»: sahifalar katta, masshtab kichraytirilmoqda (${sc.toFixed(2)})...`, true); }
-        finally { if (doc.destroy) await doc.destroy(); }
-      }
-      fs.rmSync(pf, { force: true });
-    }
-    note(f, `✓ «${nm}»: ${f.out.length} bo'lak (${(f.out.reduce((a, x) => a + x.size, 0) / 1048576).toFixed(1)} MB)`, true);
+    note(f, `✅ «${nm}»: yuklab olindi (${(fs.statSync(file).size / 1048576).toFixed(1)} MB). Ochilmoqda...`, true); if (hd.toString("latin1") != "\%PDF-") { if (hd[0] == 0x50 && hd[1] == 0x4b) throw Error("ZIP qo'llab-quvvatlanmaydi"); await add(fs.readFileSync(file)); fs.rmSync(file, { force: true }); } else { const pf = file + ".pdf"; fs.renameSync(file, pf); const { pdf } = await import("pdf-to-img"); let sc = estScale(pf); for (let t = 0; ; t++) { const doc = await pdf(pf, { scale: sc }); let pg = 0; try { for await (const png of doc) { await add(png); pg++; note(f, `⚙️ «${nm}»: sahifa ${pg}/${doc.length || "?"} tayyorlandi (${f.out.length} bo'lak)`); } break; } catch (e) { if (t >= 4 \vert{}\vert{} !/too big\vert{}invalid value\vert{}size/i.test(e.message)) throw e; f.out = []; sc = Math.max(0.2, sc * 0.7); note(f, `⚙️ «${nm}»: sahifalar katta, masshtab kichraytirilmoqda (${sc.toFixed(2)})...`, true); } finally { if (doc.destroy) await doc.destroy(); } } fs.rmSync(pf, { force: true }); } note(f, `✓ «${nm}»: ${f.out.length} bo'lak (${(f.out.reduce((a, x) => a + x.size, 0) / 1048576).toFixed(1)} MB)`, true);
   }
+
   // ---- fayl qabul qilish (yuborilgan tartibda ketma-ket tayyorlanadi) ----
   async function onFile(id, s, m) {
     if (s.step != "files") return say(id, s.step == "num" ? "Avval bob raqamini kiriting." : s.step == "vip" ? "Avval bob turini tanlang: «Obuna» yoki «Bepul» (yuqoridagi tugmalar)." : "Avval havola kiriting.");
@@ -144,20 +122,12 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (m.photo) { const p = m.photo[m.photo.length - 1]; fid = p.file_id; size = p.file_size || 0; name = "foto"; kind = "img"; }
     else { const d = m.document, mt = d.mime_type || ""; fid = d.file_id; size = d.file_size || 0; name = d.file_name || "fayl"; kind = /pdf/i.test(mt) || /\.pdf$/i.test(name) ? "pdf" : /^image\//.test(mt) || /\.(jpe?g|png|webp)$/i.test(name) ? "img" : ""; }
     if (!kind) return say(id, "Bu fayl turi qo'llab-quvvatlanmaydi. PDF, JPG, PNG yoki WEBP yuboring.");
-    if (size > LIMIT) return say(id, `«${esc(name)}» 20 MB dan katta. Telegram botlarga bundan katta faylni yuklab olishga ruxsat bermaydi. Faylni Google Drive'ga yuklab havolasini yuboring yoki bo'lib yuboring.`);
+    if (size > LIMIT) return say(id, `«${esc(name)}» ${Math.round(LIMIT / 1048576)} MB dan katta. Kattaroq fayl uchun Google Drive havolasini yuboring.`);
     enqueue(id, s, { mid: m.message_id, fid, name, kind, size, out: null });
   }
   function enqueue(id, s, f) {
     f.chat = id; s.files.push(f); s.pending++; clearTimeout(s.t);
-    say(id, `📥 «${esc(f.name)}» qabul qilindi${f.size ? ` (${(f.size / 1048576).toFixed(1)} MB)` : ""}. Navbatda: ${s.pending}`).then(r => { f.pm = r && r.message_id; });
-    s.q = s.q.then(() => prep(s, f)).catch(e => { console.error("prep:", e); f.out = null; s.errs.push(`${f.name}: ${e.message}`); s.files = s.files.filter(x => x !== f); if (s.multi) s.failed = true; note(f, `❌ «${esc(f.name)}»: ${esc(e.message)}`, true); })
-      .then(() => { s.pending--; if (!s.pending) s.t = setTimeout(() => status(id, s), 2000); });
-  }
-  function status(id, s) {
-    if (SS.get(id) !== s || s.pending || s.busy) return;
-    const ok = s.files.filter(f => f.out), n = ok.reduce((a, f) => a + f.out.length, 0), mb = (ok.reduce((a, f) => a + f.out.reduce((b, x) => b + x.size, 0), 0) / 1048576).toFixed(1);
-    const errs = s.errs.splice(0), head = (ok.length ? (s.multi ? `Tayyor ✓ ${ok.length} fayl = ${ok.length} bob (${s.num}-bobdan) · ${n} bo'lak (${mb} MB)` : `Tayyor ✓ ${ok.length} fayl → ${n} bo'lak (${mb} MB)`) : "Tayyor fayl yo'q") + (s.multi && s.failed ? "\n⚠️ Xatoli fayl bor: raqamlar siljimasligi uchun /cancel qilib qaytadan boshlang." : "");
-    say(id, head + (errs.length ? `\n⚠️ Xato: ${errs.map(esc).join("; ")}` : "") + (ok.length ? "\nYana fayl yuborishingiz yoki saqlashingiz mumkin." : "\nFaylni qayta yuboring yoki Google Drive havolasini tashlang."), ok.length ? SAVEKB : [[{ text: "Bekor ✕", callback_data: "cancel" }]]);
+    say(id, `📥 «${esc(f.name)}» qabul qilindi${f.size ? ` (${(f.size / 1048576).toFixed(1)} MB)` : ""}. Navbatda: ${s.pending}`).then(r => { f.pm = r && r.message_id; }); s.q = s.q.then(() => prep(s, f)).catch(e => { console.error("prep:", e); f.out = null; s.errs.push(`${f.name}: ${e.message}`); s.files = s.files.filter(x => x !== f); if (s.multi) s.failed = true; note(f, `❌ «${esc(f.name)}»: ${esc(e.message)}`, true); }) .then(() => { s.pending--; if (!s.pending) s.t = setTimeout(() => status(id, s), 2000); }); } function status(id, s) { if (SS.get(id) !== s \vert{}\vert{} s.pending \vert{}\vert{} s.busy) return; const ok = s.files.filter(f => f.out), n = ok.reduce((a, f) => a + f.out.length, 0), mb = (ok.reduce((a, f) => a + f.out.reduce((b, x) => b + x.size, 0), 0) / 1048576).toFixed(1); const errs = s.errs.splice(0), head = (ok.length ? (s.multi ? `Tayyor ✓ ${ok.length} fayl = ${ok.length} bob (${s.num}-bobdan) · ${n} bo'lak (${mb} MB)` : `Tayyor ✓ ${ok.length} fayl → ${n} bo'lak (${mb} MB)`) : "Tayyor fayl yo'q") + (s.multi && s.failed ? "\n⚠️ Xatoli fayl bor: raqamlar siljimasligi uchun /cancel qilib qaytadan boshlang." : ""); say(id, head + (errs.length ? `\n⚠️ Xato: ${errs.map(esc).join("; ")}` : "") + (ok.length ? "\nYana fayl yuborishingiz yoki saqlashingiz mumkin." : "\nFaylni qayta yuboring yoki Google Drive havolasini tashlang."), ok.length ? SAVEKB : [[{ text: "Bekor ✕", callback_data: "cancel" }]]);
   }
 
   // ---- Cloudinary ga yuklash va bazaga yozish ----
@@ -167,49 +137,35 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     for (const z of bases) {
       try {
         const fd = new FormData(); fd.append("file", new Blob([buf], { type: "image/webp" }), "p.webp"); fd.append("upload_preset", z.preset);
-        const j = await (await fetch(`https://api.cloudinary.com/v1_1/${z.cloud}/image/upload`, { method: "POST", body: fd })).json();
-        if (j.secure_url) return j.secure_url; err = j.error && j.error.message;
-      } catch (e) { err = e.message; }
-    }
-    throw Error(err || "Baza qo'shilmagan");
-  }
-  async function saveMulti(id, s) { // har bir fayl = alohida bob (num, num+1, ...)
-    const files = s.files.filter(f => f.out && f.out.length).sort((a, b) => a.mid - b.mid);
-    if (!files.length) return say(id, "Saqlash uchun tayyor fayl yo'q. Fayl yuboring.");
-    if (s.failed) return say(id, "⚠️ Xatoli fayl bor: raqamlar siljib ketmasligi uchun /cancel bilan bekor qilib, havolani qayta yuboring.");
-    files.forEach((f, i) => { if (f.n == null) f.n = s.num + i; });
-    const todo = files.filter(f => !f.done), done = [];
-    s.busy = true;
-    try {
-      const cur = await M.findOne({ _id: s.mg._id }); if (!cur) throw Error("Manga topilmadi");
-      const have = new Set((cur.chapters || []).map(c => c.num)); todo.forEach(f => { if (have.has(f.n)) throw Error(`${f.n}-bob allaqachon mavjud`); });
-      const bases = await bz(); if (!store && !bases.length) throw Error("Baza yo'q: R2 ni ulang yoki Admin paneli > Baza ga Cloudinary qo'shing");
+        const j = await (await fetch(`https://api.cloudinary.com/v1_1/${z.cloud}/image/upload`, { method: "POST", body: fd })).json(); if (j.secure_url) return j.secure_url; err = j.error && j.error.message; } catch (e) { err = e.message; } } throw Error(err \vert{}\vert{} "Baza qo'shilmagan"); } async function saveMulti(id, s) { // har bir fayl = alohida bob (num, num+1, ...) const files = s.files.filter(f => f.out && f.out.length).sort((a, b) => a.mid - b.mid); if (!files.length) return say(id, "Saqlash uchun tayyor fayl yo'q. Fayl yuboring."); if (s.failed) return say(id, "⚠️ Xatoli fayl bor: raqamlar siljib ketmasligi uchun /cancel bilan bekor qilib, havolani qayta yuboring."); files.forEach((f, i) => { if (f.n == null) f.n = s.num + i; }); const todo = files.filter(f => !f.done), done = []; s.busy = true; try { const cur = await M.findOne({ _id: s.mg._id }); if (!cur) throw Error("Manga topilmadi"); const have = new Set((cur.chapters \vert{}\vert{} []).map(c => c.num)); todo.forEach(f => { if (have.has(f.n)) throw Error(`${f.n}-bob allaqachon mavjud`); });
+      const bases = await bz();
+      if (!store && !bases.length) throw Error("Baza yo'q: R2 ni ulang yoki Admin paneli > Baza ga Cloudinary qo'shing");
       for (const f of todo) {
-        const n = f.n, all = f.out, note = await say(id, `📤 ${n}-bob yuklanmoqda: 0/${all.length}`), urls = []; let k = 0, dn = 0, fail = null, last = 0;
-        const worker = async () => { while (k < all.length && !fail) { const j = k++; try { const buf = fs.readFileSync(all[j].p); let u, er; for (let t = 0; t < 3 && !u; t++) { try { u = await up(buf, bases); } catch (e) { er = e; } } if (!u) throw er; urls[j] = u; dn++; if (note && Date.now() - last > 3000) { last = Date.now(); edit(id, note.message_id, `📤 ${n}-bob yuklanmoqda: ${dn}/${all.length}`); } } catch (e) { fail = e; } } };
-        await Promise.all([worker(), worker(), worker()]); if (fail) throw fail;
-        const cid = Date.now();
-        await P.insertOne({ _id: cid, mid: s.mg._id, pages: all.map((x, j) => ({ u: urls[j], w: x.w, h: x.h })) });
-        await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: n, vol: 0, season: 0, title: "", vip: s.vip ? 1 : 0, at: cid } } });
-        if (notifyChapter) notifyChapter(s.mg, { num: n });
-        f.done = true; done.push(n); if (note) edit(id, note.message_id, `✓ ${n}-bob yuklandi (${all.length} bo'lak)`);
-      }
-      const link = (SITE ? SITE + "/" : "animanxwa://") + `${s.mg.type.toLowerCase()}/${slug(s.mg.title) || s.mg._id}/${done[0]}`;
-      await say(id, `${esc(s.mg.title)} ga\n<b>${done.length} ta bob yuklandi ✓</b> (${done[0]}–${done[done.length - 1]})\nHavola: ${link}`);
+        const n = f.n, all = f.out, note = await say(id, `📤 ${n}-bob yuklanmoqda: 0/${all.length}`), urls = [];
+        let k = 0, dn = 0, fail = null, last = 0;
+        const worker = async () => {
+          while (k < all.length && !fail) {
+            const j = k++;
+            try {
+              const buf = fs.readFileSync(all[j].p); let u, er;
+              for (let t = 0; t < 3 && !u; t++) { try { u = await up(buf, bases); } catch (e) { er = e; } }
+              if (!u) throw er; urls[j] = u; dn++;
+              if (note && Date.now() - last > 3000) { last = Date.now(); edit(id, note.message_id, `📤 ${n}-bob yuklanmoqda:${dn}/${all.length}`); } } catch (e) { fail = e; } } }; await Promise.all([worker(), worker(), worker()]); if (fail) throw fail; const cid = Date.now(); await P.insertOne({ _id: cid, mid: s.mg._id, pages: all.map((x, j) => ({ u: urls[j], w: x.w, h: x.h })) }); await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: n, vol: 0, season: 0, title: "", vip: s.vip ? 1 : 0, at: cid } } }); if (notifyChapter) notifyChapter(s.mg, { num: n }); f.done = true; done.push(n); if (note) edit(id, note.message_id, `✓ ${n}-bob yuklandi (${all.length} bo'lak)`); } const link = (SITE ? SITE + "/" : "animanxwa://") + `${s.mg.type.toLowerCase()}/${slug(s.mg.title) \vert{}\vert{} s.mg._id}/${done[0]}`;
+      await say(id, `${esc(s.mg.title)} ga\n<b>${done.length} ta bob yuklandi ✓</b> (${done[0]}–${done[done.length - 1]})\nHavola:${link}`);
       reset(id);
-    } catch (e) { s.busy = false; say(id, "Xato: " + esc(e.message) + (done.length ? `\nShu safar yuklangan boblar: ${done.join(", ")}. Qolganlarini «Saqlash ✓» bilan davom ettiring.` : "\nQayta urinish uchun «Saqlash ✓» ni bosing."), SAVEKB); }
+    } catch (e) {
+      s.busy = false;
+      say(id, "Xato: " + esc(e.message) + (done.length ? `\nShu safar yuklangan boblar: ${done.join(", ")}. Qolganlarini «Saqlash ✓» bilan davom ettiring.` : "\nQayta urinish uchun «Saqlash ✓» ni bosing."), SAVEKB);
+    }
   }
   async function save(id, s) {
     if (s.multi) return saveMulti(id, s);
     const all = s.files.filter(f => f.out).sort((a, b) => a.mid - b.mid).flatMap(f => f.out);
     if (!all.length) return say(id, "Saqlash uchun tayyor fayl yo'q. Fayl yuboring.");
     s.busy = true;
-    const note = await say(id, `Yuklanmoqda: 0/${all.length}`);
-    try {
-      const cur = await M.findOne({ _id: s.mg._id });
-      if (!cur) throw Error("Manga topilmadi");
-      if ((cur.chapters || []).some(c => c.num == s.num)) throw Error(`${s.num}-bob allaqachon mavjud`);
-      const bases = await bz(); if (!store && !bases.length) throw Error("Baza yo'q: R2 ni ulang yoki Admin paneli > Baza ga Cloudinary qo'shing");
+    const note = await say(id, `Yuklanmoqda: 0/${all.length}`); try { const cur = await M.findOne({ _id: s.mg._id }); if (!cur) throw Error("Manga topilmadi"); if ((cur.chapters \vert{}\vert{} []).some(c => c.num == s.num)) throw Error(`${s.num}-bob allaqachon mavjud`);
+      const bases = await bz();
+      if (!store && !bases.length) throw Error("Baza yo'q: R2 ni ulang yoki Admin paneli > Baza ga Cloudinary qo'shing");
       const urls = []; let k = 0, done = 0, fail = null, last = 0;
       const worker = async () => {
         while (k < all.length && !fail) {
@@ -217,41 +173,19 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
           try {
             const buf = fs.readFileSync(all[i].p); let u, er;
             for (let t = 0; t < 3 && !u; t++) { try { u = await up(buf, bases); } catch (e) { er = e; } }
-            if (!u) throw er;
-            urls[i] = u; done++;
-            if (note && Date.now() - last > 3000) { last = Date.now(); edit(id, note.message_id, `Yuklanmoqda: ${done}/${all.length}`); }
-          } catch (e) { fail = e; }
-        }
-      };
-      await Promise.all([worker(), worker(), worker()]);
-      if (fail) throw fail;
-      const cid = Date.now();
-      await P.insertOne({ _id: cid, mid: s.mg._id, pages: all.map((x, i) => ({ u: urls[i], w: x.w, h: x.h })) });
-      await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: s.num, vol: 0, season: 0, title: "", vip: s.vip ? 1 : 0, at: cid } } });
-      if (notifyChapter) notifyChapter(s.mg, { num: s.num });
-      const link = (SITE ? SITE + "/" : "animanxwa://") + `${s.mg.type.toLowerCase()}/${slug(s.mg.title) || s.mg._id}/${s.num}`;
-      await say(id, `${esc(s.mg.title)} ga\n<b>${s.num}-bob yuklandi ✓</b>\nHavola: ${link}`);
-      reset(id);
-    } catch (e) { s.busy = false; say(id, "Xato: " + esc(e.message) + "\nQayta urinish uchun «Saqlash ✓» ni bosing.", SAVEKB); }
-  }
-
-  // ---- xabarlar ----
-  function setNum(id, s, t) {
-    if (!s.mg) return say(id, "Avval havola kiriting.");
-    const n = parseFloat(String(t).replace(",", "."));
-    if (!isFinite(n) || n < 0) return say(id, "Raqam kiriting (masalan: 4).");
-    if (!s.multi && (s.mg.chapters || []).some(c => c.num == n)) return say(id, `${n}-bob allaqachon mavjud. Boshqa raqam kiriting.`);
+            if (!u) throw er; urls[i] = u; done++;
+            if (note && Date.now() - last > 3000) { last = Date.now(); edit(id, note.message_id, `Yuklanmoqda: ${done}/${all.length}`); } } catch (e) { fail = e; } } }; await Promise.all([worker(), worker(), worker()]); if (fail) throw fail; const cid = Date.now(); await P.insertOne({ _id: cid, mid: s.mg._id, pages: all.map((x, i) => ({ u: urls[i], w: x.w, h: x.h })) }); await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: s.num, vol: 0, season: 0, title: "", vip: s.vip ? 1 : 0, at: cid } } }); if (notifyChapter) notifyChapter(s.mg, { num: s.num }); const link = (SITE ? SITE + "/" : "animanxwa://") + `${s.mg.type.toLowerCase()}/${slug(s.mg.title) \vert{}\vert{} s.mg._id}/${s.num}`;
+      await say(id, `${esc(s.mg.title)} ga\n<b>${s.num}-bob yuklandi ✓</b>\nHavola: ${link}`); reset(id); } catch (e) { s.busy = false; say(id, "Xato: " + esc(e.message) + "\nQayta urinish uchun «Saqlash ✓» ni bosing.", SAVEKB); } }  // ---- xabarlar ---- function setNum(id, s, t) { if (!s.mg) return say(id, "Avval havola kiriting."); const n = parseFloat(String(t).replace(",", ".")); if (!isFinite(n) \vert{}\vert{} n < 0) return say(id, "Raqam kiriting (masalan: 4)."); if (!s.multi && (s.mg.chapters \vert{}\vert{} []).some(c => c.num == n)) return say(id, `${n}-bob allaqachon mavjud. Boshqa raqam kiriting.`);
     s.num = n; s.step = "vip";
     return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob${s.multi ? " (va keyingilari)" : ""}</b>\nBob turi qanday bo'lsin?`, [[{ text: "🔒 Obuna", callback_data: "vip:1" }, { text: "🆓 Bepul", callback_data: "vip:0" }]]);
   }
   function askFiles(id, s) {
-    const n = s.num, tag = s.vip ? "🔒 Obuna" : "🆓 Bepul";
+    const n = s.num, tag = s.vip ? "🔒 Obuna" : "🆓 Bepul", limMb = Math.round(LIMIT / 1048576);
     if (s.multi) return say(id, `📚 <b>${esc(s.mg.title)}</b> — ko'p bob rejimi (${tag}): <b>${n}-bobdan</b> boshlanadi.\nEndi PDF fayllarni yuboring (yoki Drive havolalarini): har bir fayl alohida bob bo'ladi (1-fayl → ${n}-bob, 2-fayl → ${n + 1}-bob ...). Tugagach «Saqlash ✓» ni bosing.`);
-    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b> (${tag})\nEndi PDF yoki rasmlarni yuboring (bir nechta fayl mumkin, yuborilgan tartibda qo'shiladi).\nSifat saqlansin desangiz rasmlarni «Fayl» (document) sifatida yuboring. Telegram orqali bittasi 20 MB gacha; kattasi bo'lsa Google Drive havolasini yuboring («Havolasi bor har kim» ruxsati bilan).`);
+    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b> (${tag})\nEndi PDF yoki rasmlarni yuboring (bir nechta fayl mumkin, yuborilgan tartibda qo'shiladi).\nSifat saqlansin desangiz rasmlarni «Fayl» (document) sifatida yuboring. Telegram orqali bittasi ${limMb} MB gacha; kattasi bo'lsa Google Drive havolasini yuboring («Havolasi bor har kim» ruxsati bilan).`);
   }
 
   // ================= OBUNA SOTIB OLISH: chek qabul qilish va admin tasdiqlashi =================
-  // oqim: ilova -> t.me/AniManxwaBot?start=Obuna_<ID> -> to'lov ma'lumoti -> "To'ladim" -> chek -> izoh -> adminga -> "Obuna berish" + kun -> ilovada obuna
   const TU = db && db.collection("tgusers"), PQ = db && db.collection("payreq");
   const SITEBASE = SITE || "https://zerion.uz";
   const p2 = n => String(n).padStart(2, "0"), fd = ts => { const d = new Date(ts + 5 * 36e5); return p2(d.getUTCDate()) + "." + p2(d.getUTCMonth() + 1) + "." + d.getUTCFullYear(); };
@@ -283,50 +217,86 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       await PQ.updateOne({ _id: rid }, { $set: { status: "denied", by: from, end: Date.now() } });
       tg("editMessageReplyMarkup", { chat_id: cid, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {});
       await tg("sendMessage", { chat_id: req.tg, text: "Chekingiz qabul qilinmadi\nChekingiz soxta yoki umuman chek bo'lmagan bo'lsa kerak!\nIlovaga kiring va qayta Obuna olish tugmasini bosing", reply_markup: { inline_keyboard: [[{ text: "Profilga kirish", url: SITEBASE + "/Profile" }]] } }).catch(() => {});
-      await say(cid, "✕ Bekor qilindi, foydalanuvchiga xabar yuborildi."); return true;
+      await say(cid, "✕ Bekor qilindi, foydalanuvchiga xabar yuborildi.");
+      return true;
     }
-    const m = u.message; if (!m || !m.from || m.chat.type !== "private") return false;
+    const m = u.message;
+    if (!m || !m.from || m.chat.type !== "private") return false;
     const id = m.chat.id, text = (m.text || "").trim(), adm = ADMINS.has(String(m.from.id)), t = await TU.findOne({ _id: id });
-    const lm = /^\/start\s+L_([a-f0-9]{16,40})\s*$/i.exec(text); // Telegram orqali kirish (ilovadan)
+    const lm = /^\/start\s+L_([a-f0-9]{16,40})\s*$/i.exec(text);
     if (lm) {
       const ACC = db.collection("acc"), ACODE = db.collection("acode"), doc = await ACODE.findOne({ _id: "tg:" + lm[1].toLowerCase() });
       if (!doc) { await say(id, "Kirish so'rovi eskirgan. Ilovada «Telegram orqali kirish» ni qaytadan bosing."); return true; }
       const name = [m.from.first_name, m.from.last_name].filter(Boolean).join(" ") || m.from.username || "Foydalanuvchi", sub = "tg" + m.from.id;
-      let pic = ""; // profil rasmi R2 ga ko'chiriladi (Telegram havolasida bot kaliti bor, uni ochib bo'lmaydi)
-      try { if (store) { const ph = await tg("getUserProfilePhotos", { user_id: m.from.id, limit: 1 }), sz = ph.photos && ph.photos[0]; if (sz && sz.length) { const f = await tg("getFile", { file_id: sz[sz.length - 1].file_id }), rr = await fetch("https://api.telegram.org/file/bot" + TOKEN + "/" + f.file_path); if (rr.ok) pic = await store.put("av/" + m.from.id + "-" + Date.now().toString(36) + ".jpg", Buffer.from(await rr.arrayBuffer()), "image/jpeg"); } } } catch (e) { console.error("avatar:", e.message); }
+      let pic = "";
+      try {
+        if (store) {
+          const ph = await tg("getUserProfilePhotos", { user_id: m.from.id, limit: 1 }), sz = ph.photos && ph.photos[0];
+          if (sz && sz.length) {
+            const f = await tg("getFile", { file_id: sz[sz.length - 1].file_id }), rr = await fetch("https://api.telegram.org/file/bot" + TOKEN + "/" + f.file_path);
+            if (rr.ok) pic = await store.put("av/" + m.from.id + "-" + Date.now().toString(36) + ".jpg", Buffer.from(await rr.arrayBuffer()), "image/jpeg");
+          }
+        }
+      } catch (e) { console.error("avatar:", e.message); }
       await ACC.updateOne({ _id: sub }, { $set: { name, tg: m.from.id, username: m.from.username || "", email: "", at: Date.now(), ...(pic ? { picture: pic } : {}) }, $setOnInsert: { first: Date.now() } }, { upsert: true });
       await ACODE.updateOne({ _id: doc._id }, { $set: { done: true, sub } });
-      await TU.updateOne({ _id: m.from.id }, { $set: { uid: doc.uid, name, username: m.from.username || "" }, $setOnInsert: { first: Date.now() } }, { upsert: true }); // to'lov uchun ham shu ID ishlaydi
-      await say(id, "✅ Kirish tasdiqlandi, <b>" + esc(name) + "</b>!\nEndi AniManxwa ilovasiga qayting, u o'zi kiradi."); return true;
+      await TU.updateOne({ _id: m.from.id }, { $set: { uid: doc.uid, name, username: m.from.username || "" }, $setOnInsert: { first: Date.now() } }, { upsert: true });
+      await say(id, "✅ Kirish tasdiqlandi, <b>" + esc(name) + "</b>!\nEndi AniManxwa ilovasiga qayting, u o'zi kiradi.");
+      return true;
     }
     const sm = /^\/start\s+Obuna_(\d{10,40})\s*$/i.exec(text);
-    if (sm) { await TU.updateOne({ _id: id }, { $set: { uid: sm[1], name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" "), username: m.from.username || "", st: null, at: Date.now() }, $setOnInsert: { first: Date.now() } }, { upsert: true }); await sendPayInfo(id); return true; }
-    if (adm && /^\/tolov\b/i.test(text)) { await TU.updateOne({ _id: id }, { $set: { st: "payimg" }, $setOnInsert: { first: Date.now() } }, { upsert: true }); const c = await payCfg(); await say(id, "💳 To'lov ma'lumotini sozlash: rasm yuboring (karta rasmi), rasm tagiga (izoh) karta raqami va ko'rsatmani yozing. Bekor qilish: /cancel" + (c.caption ? "\n\nHozirgi matn:\n" + esc(c.caption) : "")); return true; }
+    if (sm) {
+      await TU.updateOne({ _id: id }, { $set: { uid: sm[1], name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" "), username: m.from.username || "", st: null, at: Date.now() }, $setOnInsert: { first: Date.now() } }, { upsert: true });
+      await sendPayInfo(id);
+      return true;
+    }
+    if (adm && /^\/tolov\b/i.test(text)) {
+      await TU.updateOne({ _id: id }, { $set: { st: "payimg" }, $setOnInsert: { first: Date.now() } }, { upsert: true });
+      const c = await payCfg();
+      await say(id, "💳 To'lov ma'lumotini sozlash: rasm yuboring (karta rasmi), rasm tagiga (izoh) karta raqami va ko'rsatmani yozing. Bekor qilish: /cancel" + (c.caption ? "\n\nHozirgi matn:\n" + esc(c.caption) : ""));
+      return true;
+    }
     const om = adm && /^\/obuna\s+(\d{10,40})\s+(\d{1,4})\s*$/i.exec(text);
     if (om) { const until = await grant(id, { uid: om[1] }, +om[2]); await say(id, `✅ ${om[1]} ga ${om[2]} kunga obuna berildi (${fd(until)} gacha).`); return true; }
     if (adm && /^\/cancel/i.test(text) && t && t.st) { await setSt(id, null); await say(id, "Bekor qilindi."); return true; }
     if (t && t.st == "payimg" && adm) {
       if (!m.photo) { await say(id, "Rasm yuboring (izohi bilan)."); return true; }
       await C.updateOne({ _id: "pay" }, { $set: { photo: m.photo[m.photo.length - 1].file_id, caption: (m.caption || "").slice(0, 1000) } }, { upsert: true });
-      await setSt(id, null); await say(id, "✅ To'lov ma'lumoti saqlandi. Foydalanuvchilarga shunday ko'rinadi:"); await sendPayInfo(id); return true;
+      await setSt(id, null);
+      await say(id, "✅ To'lov ma'lumoti saqlandi. Foydalanuvchilarga shunday ko'rinadi:");
+      await sendPayInfo(id);
+      return true;
     }
     if (t && t.st == "days" && adm) {
-      const n = /^\d{1,4}$/.test(text) ? +text : 0; if (n < 1) { await say(id, "Kun sonini raqam bilan yozing (1 dan 3650 gacha). Bekor qilish: /cancel"); return true; }
-      const req = await PQ.findOne({ _id: t.req }); await setSt(id, null);
+      const n = /^\d{1,4}$/.test(text) ? +text : 0;
+      if (n < 1) { await say(id, "Kun sonini raqam bilan yozing (1 dan 3650 gacha). Bekor qilish: /cancel"); return true; }
+      const req = await PQ.findOne({ _id: t.req });
+      await setSt(id, null);
       if (!req || req.status != "new") { await say(id, "Bu chek allaqachon ko'rib chiqilgan."); return true; }
       const until = await grant(id, req, n);
       await PQ.updateOne({ _id: req._id }, { $set: { status: "done", days: n, until, by: m.from.id, end: Date.now() } });
       if (t.am) tg("editMessageReplyMarkup", { chat_id: id, message_id: t.am, reply_markup: { inline_keyboard: [] } }).catch(() => {});
-      await tg("sendMessage", { chat_id: req.tg, text: `Chekingiz qabul qilindi ✅, Sizga ${n}-kunga obuna berildi\nObuna ${fd(until)} gacha amal qiladi.` }).catch(() => {});
-      await say(id, `✅ Berildi: ${esc(req.name || "")} (ID ${req.uid}) — ${n} kun, ${fd(until)} gacha.`); return true;
+      await tg("sendMessage", { chat_id: req.tg, text: `Chekingiz qabul qilindi ✅, Sizga ${n}-kunga obuna berildi\nObuna${fd(until)} gacha amal qiladi.` }).catch(() => {});
+      await say(id, `✅ Berildi: ${esc(req.name \vert{}\vert{} "")} (ID ${req.uid}) — ${n} kun,${fd(until)} gacha.`);
+      return true;
     }
     if (t && t.st == "chek" && !adm || t && t.st == "chek" && adm) {
       const k = m.photo ? "photo" : m.document ? "document" : m.video ? "video" : m.video_note ? "video" : "";
       if (!k) { await say(id, "Chekni rasm, fayl yoki video qilib yuboring."); return true; }
-      await setSt(id, "izoh", { cm: m.message_id }); await say(id, "Adminga berilishi kerak bo'lgan tushuntirish bo'lsa yozing", [[{ text: "O'tkazib yuborish", callback_data: "skip" }]]); return true;
+      await setSt(id, "izoh", { cm: m.message_id });
+      await say(id, "Adminga berilishi kerak bo'lgan tushuntirish bo'lsa yozing", [[{ text: "O'tkazib yuborish", callback_data: "skip" }]]);
+      return true;
     }
-    if (t && t.st == "izoh") { if (!text) { await say(id, "Matn yozing yoki «O'tkazib yuborish» ni bosing.", [[{ text: "O'tkazib yuborish", callback_data: "skip" }]]); return true; } await finishReq(id, t, text.slice(0, 600)); return true; }
-    if (!adm) { if (text && !text.startsWith("/start")) await say(id, "Obuna olish uchun ilovada Profil → «Obuna olish» tugmasini bosing."); else if (/^\/start/i.test(text)) await say(id, "Salom! 👋 AniManxwa botiga xush kelibsiz.\nObuna olish uchun ilovada Profil → «Obuna olish» tugmasini bosing."); return true; }
+    if (t && t.st == "izoh") {
+      if (!text) { await say(id, "Matn yozing yoki «O'tkazib yuborish» ni bosing.", [[{ text: "O'tkazib yuborish", callback_data: "skip" }]]); return true; }
+      await finishReq(id, t, text.slice(0, 600));
+      return true;
+    }
+    if (!adm) {
+      if (text && !text.startsWith("/start")) await say(id, "Obuna olish uchun ilovada Profil → «Obuna olish» tugmasini bosing.");
+      else if (/^\/start/i.test(text)) await say(id, "Salom! 👋 AniManxwa botiga xush kelibsiz.\nObuna olish uchun ilovada Profil → «Obuna olish» tugmasini bosing.");
+      return true;
+    }
     return false;
   }
   async function finishReq(id, t, comment) {
@@ -334,32 +304,35 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     await PQ.insertOne({ _id: rid, tg: id, uid: t.uid || "", name: t.name || "", username: t.username || "", comment, status: "new", at: Date.now() });
     await setSt(id, null);
     await say(id, "Chekingiz qabul qilindi, 1-2 soatlarda hisobingizga obuna o'rnatib beriladi");
-    const cap = `🧾 Yangi chek\nFoydalanuvchi: ${t.name || "-"}${t.username ? " (@" + t.username + ")" : ""}\nTelegram ID: ${id}\nIlova ID: ${t.uid || "-"}\nHozirgi obuna: ${d && d.premium > Date.now() ? fd(d.premium) + " gacha" : "yo'q"}\nIzoh: ${comment || "-"}`;
+    const cap = `🧾 Yangi chek\nFoydalanuvchi: ${t.name \vert{}\vert{} "-"}${t.username ? " (@" + t.username + ")" : ""}\nTelegram ID: ${id}\nIlova ID:${t.uid || "-"}\nHozirgi obuna: ${d && d.premium > Date.now() ? fd(d.premium) + " gacha" : "yo'q"}\nIzoh: ${comment || "-"}`;
     const kb = { inline_keyboard: [[{ text: "Obuna berish", callback_data: "g:" + rid }, { text: "Bekor qilish", callback_data: "d:" + rid }]] };
     for (const a of ADMINS) tg("copyMessage", { chat_id: a, from_chat_id: id, message_id: t.cm, caption: cap.slice(0, 1000), reply_markup: kb }).catch(e => { console.error("chek:", e.message); say(a, cap, kb.inline_keyboard); });
   }
 
-
-  // ================= REELS: admin botga video yuboradi -> manga tanlaydi -> tayyor =================
+// ================= REELS: admin botga video yuboradi -> manga tanlaydi -> tayyor =================
   const RLS = new Map(), RLC = db && db.collection("reels");
   const rx = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   async function reelFinish(id, st, mid) {
     RLS.delete(id);
-    const mg = await M.findOne({ _id: mid }, { projection: { title: 1 } }); if (!mg) return say(id, "Manga topilmadi.");
+    const mg = await M.findOne({ _id: mid }, { projection: { title: 1 } });
+    if (!mg) return say(id, "Manga topilmadi.");
     await say(id, "⏳ Video R2 ga yuklanmoqda...");
+    const tmp = path.join(os.tmpdir(), "rl-" + Date.now() + "-" + crypto.randomBytes(4).toString("hex"));
     try {
-      const f = await tg("getFile", { file_id: st.fid }), r = await fetch("https://api.telegram.org/file/bot" + TOKEN + "/" + f.file_path);
-      if (!r.ok) throw Error("Telegram faylni bermadi (" + r.status + ")");
-      const ct = /webm/.test(st.mime) ? "video/webm" : "video/mp4", buf = Buffer.from(await r.arrayBuffer());
+      await dlToFile({ chat: id, mid: st.mid, fid: st.fid, size: st.size, name: "reels" }, tmp);
+      const ct = /webm/.test(st.mime) ? "video/webm" : "video/mp4", buf = fs.readFileSync(tmp);
       const src = await store.put("r/" + Date.now().toString(36) + "-" + crypto.randomBytes(5).toString("hex") + (ct == "video/webm" ? ".webm" : ".mp4"), buf, ct);
       const lines = String(st.cap || "").split("\n").map(x => x.trim()).filter(Boolean);
       await RLC.insertOne({ _id: crypto.randomBytes(6).toString("hex"), mid, src, title: (lines[0] || "").slice(0, 100), text: lines.slice(1).join(" ").slice(0, 300), likes: 0, views: 0, at: Date.now() });
       await say(id, `✅ Reels qo'shildi: <b>${esc(mg.title)}</b>`);
     } catch (e) { console.error("reel:", e.message); await say(id, "❌ Xato: " + esc(e.message)); }
+    finally { fs.rm(tmp, { force: true }, () => {}); }
   }
-  async function reelLink(u) { // foydalanuvchi zerion.uz/reels/<id> havolasini yuborsa, bot videoni yuboradi
-    const m = u.message; if (!m || !m.text || !m.chat || m.chat.type !== "private" || !RLC) return false;
-    const x = /\/reels\/([a-f0-9]{6,20})/i.exec(m.text); if (!x) return false;
+  async function reelLink(u) {
+    const m = u.message;
+    if (!m || !m.text || !m.chat || m.chat.type !== "private" || !RLC) return false;
+    const x = /\/reels\/([a-f0-9]{6,20})/i.exec(m.text);
+    if (!x) return false;
     const id = m.chat.id, rl = await RLC.findOne({ _id: x[1].toLowerCase(), status: { $ne: "pending" } });
     if (!rl) { await say(id, "Bu reels topilmadi yoki o'chirilgan."); return true; }
     const mg = await M.findOne({ _id: rl.mid }, { projection: { title: 1, type: 1, age: 1 } });
@@ -367,11 +340,13 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const sl = String((mg && mg.title) || "").toLowerCase().replace(/[ʻ'’‘`]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
     const cap = ("🎬 " + ((mg && mg.title) || "") + (rl.title ? " — " + rl.title : "") + (mg ? "\n📖 O'qish: " + SITEBASE + "/" + String(mg.type || "manga").toLowerCase() + "/" + sl + "/" : "")).slice(0, 1000);
     try {
-      let size = 0; try { size = +((await fetch(rl.src, { method: "HEAD" })).headers.get("content-length") || 0); } catch (e) { }
+      let size = 0; try { size = +((await fetch(rl.src, { method: "HEAD" })).headers.get("content-length") || 0); } catch (e) {}
       if (size && size <= 20 * 1024 * 1024) { await tg("sendVideo", { chat_id: id, video: rl.src, caption: cap, supports_streaming: true }); }
       else if (size && size <= 49 * 1024 * 1024) {
-        const buf = Buffer.from(await (await fetch(rl.src)).arrayBuffer()), fd = new FormData(); fd.append("chat_id", String(id)); fd.append("caption", cap); fd.append("supports_streaming", "true"); fd.append("video", new Blob([buf], { type: "video/mp4" }), "reels.mp4");
-        const r = await fetch("https://api.telegram.org/bot" + TOKEN + "/sendVideo", { method: "POST", body: fd }); if (!r.ok) throw Error("Telegram: " + r.status);
+        const buf = Buffer.from(await (await fetch(rl.src)).arrayBuffer()), fd = new FormData();
+        fd.append("chat_id", String(id)); fd.append("caption", cap); fd.append("supports_streaming", "true"); fd.append("video", new Blob([buf], { type: "video/mp4" }), "reels.mp4");
+        const r = await fetch("https://api.telegram.org/bot" + TOKEN + "/sendVideo", { method: "POST", body: fd });
+        if (!r.ok) throw Error("Telegram: " + r.status);
       } else await say(id, cap + "\n\nVideo juda katta, Telegram'ga yuborib bo'lmadi: " + esc(rl.src));
     } catch (e) { console.error("reelLink:", e.message); await say(id, cap + "\n\n" + esc(rl.src)); }
     return true;
@@ -383,24 +358,30 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       if (!/^rl:/.test(data) || !id) return false;
       tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {});
       if (!ADMINS.has(String(q.from.id))) return true;
-      const st = RLS.get(id); if (!st) { await say(id, "Sessiya tugagan, videoni qayta yuboring."); return true; }
+      const st = RLS.get(id);
+      if (!st) { await say(id, "Sessiya tugagan, videoni qayta yuboring."); return true; }
       if (data == "rl:x") { RLS.delete(id); await say(id, "Bekor qilindi."); return true; }
-      await reelFinish(id, st, +data.slice(3)); return true;
+      await reelFinish(id, st, +data.slice(3));
+      return true;
     }
-    const m = u.message; if (!m || m.chat.type !== "private" || !m.from || !ADMINS.has(String(m.from.id))) return false;
+    const m = u.message;
+    if (!m || m.chat.type !== "private" || !m.from || !ADMINS.has(String(m.from.id))) return false;
     const id = m.chat.id, text = (m.text || "").trim(), vid = m.video || (m.document && /^video\//.test(m.document.mime_type || "") ? m.document : null);
     if (vid && !SS.has(id)) {
-      if ((vid.file_size || 0) > 20 * 1024 * 1024) { await say(id, "❌ Telegram botlarga 20 MB dan katta faylni yuklab olishga ruxsat bermaydi. Kattaroq video uchun ilovadagi «＋ Reels» yoki zerion.uz/admin.html dan foydalaning."); return true; }
-      RLS.set(id, { fid: vid.file_id, mime: vid.mime_type || "video/mp4", cap: m.caption || "" });
-      await say(id, "🎬 Video qabul qilindi. Qaysi manga uchun? Nomini yozing (bekor qilish: /cancel).\nVideo izohining birinchi qatori sarlavha bo'ladi."); return true;
+      if ((vid.file_size || 0) > LIMIT) { await say(id, `❌ Video ${Math.round(LIMIT / 1048576)} MB dan katta. Kattaroq video uchun ilovadagi «＋ Reels» yoki zerion.uz/admin.html dan foydalaning.`); return true; }
+      RLS.set(id, { mid: m.message_id, fid: vid.file_id, size: vid.file_size || 0, mime: vid.mime_type || "video/mp4", cap: m.caption || "" });
+      await say(id, "🎬 Video qabul qilindi. Qaysi manga uchun? Nomini yozing (bekor qilish: /cancel).\nVideo izohining birinchi qatori sarlavha bo'ladi.");
+      return true;
     }
-    const st = RLS.get(id); if (!st) return false;
+    const st = RLS.get(id);
+    if (!st) return false;
     if (/^\/cancel/i.test(text)) { RLS.delete(id); await say(id, "Bekor qilindi."); return true; }
     if (!text || text.startsWith("/")) return false;
     const l = await M.find({ title: { $regex: rx(text), $options: "i" } }, { projection: { title: 1, type: 1 } }).limit(8).toArray();
     if (!l.length) { await say(id, "Bunday manga topilmadi. Nomini boshqacha yozing yoki /cancel."); return true; }
     if (l.length == 1) { await reelFinish(id, st, l[0]._id); return true; }
-    await say(id, "Qaysi biri?", [...l.map(x => [{ text: `${x.title} (${x.type})`, callback_data: "rl:" + x._id }]), [{ text: "Bekor qilish", callback_data: "rl:x" }]]); return true;
+    await say(id, "Qaysi biri?", [...l.map(x => [{ text: `${x.title} (${x.type})`, callback_data: "rl:" + x._id }]), [{ text: "Bekor qilish", callback_data: "rl:x" }]]);
+    return true;
   }
 
   async function handle(u) {
@@ -409,8 +390,11 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (await payHandle(u).catch(e => (console.error("pay:", e), false))) return;
     if (u.callback_query) {
       const q = u.callback_query; tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {});
-      const id = q.message && q.message.chat.id; if (!id || !ADMINS.has(String(q.from.id))) return;
-      const s = SS.get(id), d = q.data || ""; if (!s) return say(id, "Havola kiriting."); if (s.busy) return;
+      const id = q.message && q.message.chat.id;
+      if (!id || !ADMINS.has(String(q.from.id))) return;
+      const s = SS.get(id), d = q.data || "";
+      if (!s) return say(id, "Havola kiriting.");
+      if (s.busy) return;
       if (d == "cancel") { reset(id); return say(id, "Bekor qilindi. Havola kiriting."); }
       if (d == "save") return s.pending ? say(id, "Hali tayyorlanmoqda, kuting...") : save(id, s);
       if (d == "multi") { s.multi = true; s.step = "num"; return say(id, "📚 <b>Ko'p bob rejimi</b>\nBoshlang'ich bob raqamini kiriting (masalan: 1). Yuboradigan har bir PDF alohida bob bo'ladi: birinchi fayl shu raqamdan, keyingilari ketma-ket."); }
@@ -419,12 +403,12 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       return;
     }
     const m = u.message;
-    if (!m || m.chat.type !== "private" || !m.from || !ADMINS.has(String(m.from.id))) return; // oddiy foydalanuvchiga javob yo'q
+    if (!m || m.chat.type !== "private" || !m.from || !ADMINS.has(String(m.from.id))) return;
     const id = m.chat.id, text = (m.text || "").trim(), s = sess(id);
     if (s.busy) return say(id, "Jarayon ketmoqda, tugashini kuting...");
     if (/^\/start/i.test(text)) { reset(id); return say(id, "Salom admin - havola kiriting"); }
     if (/^\/cancel/i.test(text)) { reset(id); return say(id, "Bekor qilindi. Havola kiriting."); }
-    if (/^\/holat/i.test(text)) { const w = await tg("getWebhookInfo").catch(() => ({})); return say(id, `RAM: ${mb()} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq · Sessiyalar: ${SS.size}\nWebhook: kutayotgan ${w.pending_update_count || 0}, oxirgi xato: ${esc(w.last_error_message || "yo'q")}`); }
+    if (/^\/holat/i.test(text)) { const w = await tg("getWebhookInfo").catch(() => ({})); return say(id, `RAM: ${mb()} MB · Limit: ${Math.round(LIMIT / 1048576)} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq · Sessiyalar: ${SS.size}\nWebhook: kutayotgan ${w.pending_update_count || 0}, oxirgi xato: ${esc(w.last_error_message || "yo'q")}`); }
     if (m.document || m.photo) return onFile(id, s, m);
     if (!text) return;
     const dids = [...text.matchAll(DRIVE)].map(x => x[1]);
@@ -447,5 +431,5 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const base = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL;
   if (!base) console.error("RENDER_EXTERNAL_URL topilmadi: Render env ga PUBLIC_URL (server manzili) yozing");
   else tg("setWebhook", { url: base.replace(/\/+$/, "") + "/tg/" + SECRET, secret_token: SECRET, allowed_updates: ["message", "callback_query"] })
-    .then(() => { console.log("Telegram webhook o'rnatildi, adminlar:", ADMINS.size); tell("🔄 Bot ishga tushdi ✓ (server qayta yuklangan bo'lishi mumkin; jarayon to'xtagan bo'lsa havolani qayta yuboring)"); }).catch(e => console.error("setWebhook xato:", e.message));
+    .then(() => { console.log("Telegram webhook o'rnatildi, adminlar:", ADMINS.size); tell(`🔄 Bot ishga tushdi ✓ (Limit: ${Math.round(LIMIT / 1048576)} MB)`); }).catch(e => console.error("setWebhook xato:", e.message));
 };
