@@ -1,4 +1,4 @@
-// Telegram bot: manga boblarini yuklash. Webhook orqali, Render'dagi shu xizmatning ichida ishlaydi.
+// Telegram bot: Smart Hybrid (PC Worker online bo'lsa kompyuterda, bo'lmasa Render'da RAM tozalab yuklaydi)
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -27,6 +27,11 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const CUT = 1500;
   const LIMIT = (HAS_MT ? 500 : 20) * 1024 * 1024;
   const SS = new Map();
+
+  // ---- PC Worker holati va navbati ----
+  let pcSeen = 0;
+  const pcOnline = () => Date.now() - pcSeen < 25000;
+  const pcJobs = new Map(); // jobId -> { id, s, f, status, resolve, reject, t }
 
   const tg = async (m, b) => {
     const r = await fetch(API + "/" + m, {
@@ -57,39 +62,30 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const fresh = () => ({ step: "link", files: [], errs: [], q: Promise.resolve(), pending: 0, busy: false, dir: null, mg: null, num: null, t: null });
   const sess = id => { let s = SS.get(id); if (!s) SS.set(id, s = fresh()); return s; };
   const wipe = s => { clearTimeout(s.t); if (s.dir) fs.rm(s.dir, { recursive: true, force: true }, () => {}); };
-  const reset = id => { const s = SS.get(id); if (s) wipe(s); SS.delete(id); };
+  const reset = id => {
+    const s = SS.get(id);
+    if (s) wipe(s);
+    SS.delete(id);
+    for (const [jid, j] of pcJobs) {
+      if (j.s === s) { clearTimeout(j.t); pcJobs.delete(jid); }
+    }
+  };
 
-  // ---- jarayon haqida xabar berish, xatolarni ko'rsatish ----
+  // ---- RAM tozalash va jarayon xabari ----
   const mb = () => Math.round(process.memoryUsage().rss / 1048576);
+  const freeMem = () => { if (global.gc) { try { global.gc(); } catch (e) {} } };
   const note = (f, text, force) => {
     if (!f.pm) return;
     const t = Date.now();
     if (!force && t - (f.lt || 0) < 2200) return;
     f.lt = t;
-    edit(f.chat, f.pm, text + `\n<i>RAM ${mb()} MB</i>`);
+    edit(f.chat, f.pm, text + `\n<i>${pcOnline() ? "💻 PC Worker" : "☁️ Render RAM " + mb() + " MB"}</i>`);
   };
   const tell = t => ADMINS.forEach(a => say(a, t));
   process.on("unhandledRejection", e => { console.error("unhandledRejection:", e); tell("⚠️ Server xatosi: " + esc(e && e.message || e)); });
   process.on("uncaughtException", e => { console.error("uncaughtException:", e); tell("⚠️ Server xatosi: " + esc(e && e.message || e)); });
 
-  // ---- MTProto (20 MB dan katta fayllarni RAMni to'ldirmasdan diskka oqim bilan yuklash) ----
-  let mtClient = null;
-  let mtInit = null;
-  async function getMT() {
-    if (mtClient) return mtClient;
-    if (mtInit) return mtInit;
-    mtInit = (async () => {
-      const apiId = +process.env.TG_API_ID;
-      const apiHash = process.env.TG_API_HASH;
-      if (!apiId || !apiHash) throw Error("TG_API_ID yoki TG_API_HASH kiritilmagan");
-      const c = new TelegramClient(new StringSession(""), apiId, apiHash, { connectionRetries: 3 });
-      await c.start({ botAuthToken: TOKEN });
-      mtClient = c;
-      return c;
-    })();
-    try { return await mtInit; } finally { mtInit = null; }
-  }
-
+  // ---- MTProto (yuklab bo'lgach ulanishni yopib RAM bo'shatadi) ----
   async function dlToFile(f, dest) {
     if (!f.size || f.size <= 20 * 1024 * 1024) {
       const info = await tg("getFile", { file_id: f.fid });
@@ -97,13 +93,17 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       if (!r.ok) throw Error("faylni yuklab bo'lmadi");
       return pipeline(Readable.fromWeb(r.body), fs.createWriteStream(dest));
     }
-    const c = await getMT();
-    const msgs = await c.getMessages(f.chat, { ids: [f.mid] });
-    const msg = msgs && msgs[0];
-    if (!msg || !msg.media) throw Error("Katta fayl topilmadi (xabarni qayta yuboring)");
+    const apiId = +process.env.TG_API_ID;
+    const apiHash = process.env.TG_API_HASH;
+    if (!apiId || !apiHash) throw Error("TG_API_ID yoki TG_API_HASH kiritilmagan");
+    const c = new TelegramClient(new StringSession(""), apiId, apiHash, { connectionRetries: 3 });
     const ws = fs.createWriteStream(dest);
     let last = 0;
     try {
+      await c.start({ botAuthToken: TOKEN });
+      const msgs = await c.getMessages(f.chat, { ids: [f.mid] });
+      const msg = msgs && msgs[0];
+      if (!msg || !msg.media) throw Error("Katta fayl topilmadi (xabarni qayta yuboring)");
       for await (const chunk of c.iterDownload({ file: msg.media, requestSize: 512 * 1024 })) {
         if (!ws.write(chunk)) await new Promise(res => ws.once("drain", res));
         if (Date.now() - last > 3000) {
@@ -113,6 +113,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       }
     } finally {
       await new Promise(res => ws.end(res));
+      try { await c.disconnect(); } catch (e) {}
+      try { await c.destroy(); } catch (e) {}
+      freeMem();
     }
   }
 
@@ -225,7 +228,31 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (!(w > 0 && h > 0)) return 1.5;
     return Math.max(0.2, Math.min(MAXW / w, 3, Math.sqrt(PDFPX / (w * h)), 30000 / h));
   }
-  async function prep(s, f) {
+
+  // ---- PC Worker orqali qayta ishlash ----
+  function dispatchToPC(s, f) {
+    return new Promise((resolve, reject) => {
+      const id = crypto.randomBytes(8).toString("hex");
+      const job = {
+        id,
+        s,
+        f,
+        status: "queued",
+        cut: s.mg.type != "Manga",
+        resolve,
+        reject,
+        t: setTimeout(() => {
+          pcJobs.delete(id);
+          reject(new Error("PC_TIMEOUT"));
+        }, 45000) // 45 soniyada PC olmasa Render o'zi davom ettiradi
+      };
+      pcJobs.set(id, job);
+      note(f, `💻 «${esc(f.name)}»: kompyuterga uzatildi, kutilmoqda...`, true);
+    });
+  }
+
+  // ---- Render ichida RAM tozalab qayta ishlash (2-yo'l) ----
+  async function prepLocal(s, f) {
     s.dir = s.dir || fs.mkdtempSync(path.join(os.tmpdir(), "ax-"));
     const cut = s.mg.type != "Manga";
     const nm = esc(f.name);
@@ -250,19 +277,22 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       if (hd[0] == 0x50 && hd[1] == 0x4b) throw Error("ZIP qo'llab-quvvatlanmaydi");
       await add(fs.readFileSync(file));
       fs.rmSync(file, { force: true });
+      freeMem();
     } else {
       const pf = file + ".pdf";
       fs.renameSync(file, pf);
       const { pdf } = await import("pdf-to-img");
       let sc = estScale(pf);
       for (let t = 0; ; t++) {
-        const doc = await pdf(pf, { scale: sc });
+        let doc = await pdf(pf, { scale: sc });
+        const totalPg = doc.length || 0;
         let pg = 0;
         try {
           for await (const png of doc) {
             await add(png);
             pg++;
-            note(f, `⚙️ «${nm}»: sahifa ${pg}/${doc.length || "?"} tayyorlandi (${f.out.length} bo'lak)`);
+            note(f, `⚙️ «${nm}»: sahifa ${pg}/${totalPg || "?"} tayyorlandi (${f.out.length} bo'lak)`);
+            if (pg % 8 === 0) freeMem();
           }
           break;
         } catch (e) {
@@ -271,12 +301,28 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
           sc = Math.max(0.2, sc * 0.7);
           note(f, `⚙️ «${nm}»: sahifalar katta, masshtab kichraytirilmoqda (${sc.toFixed(2)})...`, true);
         } finally {
-          if (doc.destroy) await doc.destroy();
+          if (doc && doc.destroy) { try { await doc.destroy(); } catch (e) {} }
+          doc = null;
+          freeMem();
         }
       }
       fs.rmSync(pf, { force: true });
+      freeMem();
     }
     note(f, `✓ «${nm}»: ${f.out.length} bo'lak (${(f.out.reduce((a, x) => a + x.size, 0) / 1048576).toFixed(1)} MB)`, true);
+  }
+
+  async function prep(s, f) {
+    if (pcOnline()) {
+      try {
+        await dispatchToPC(s, f);
+        return;
+      } catch (e) {
+        if (e.message !== "PC_TIMEOUT") throw e;
+        note(f, `⚠️ Kompyuter javob bermadi, Render serveri o'zi davom ettirmoqda...`, true);
+      }
+    }
+    return prepLocal(s, f);
   }
 
   // ---- fayl qabul qilish ----
@@ -315,7 +361,8 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     s.files.push(f);
     s.pending++;
     clearTimeout(s.t);
-    say(id, `📥 «${esc(f.name)}» qabul qilindi${f.size ? ` (${(f.size / 1048576).toFixed(1)} MB)` : ""}. Navbatda: ${s.pending}`).then(r => { f.pm = r && r.message_id; });
+    const modeTag = pcOnline() ? "💻 PC Worker" : "☁️ Render";
+    say(id, `📥 «${esc(f.name)}» qabul qilindi${f.size ? ` (${(f.size / 1048576).toFixed(1)} MB)` : ""} [${modeTag}]. Navbatda: ${s.pending}`).then(r => { f.pm = r && r.message_id; });
     s.q = s.q.then(() => prep(s, f))
       .catch(e => {
         console.error("prep:", e);
@@ -326,6 +373,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         note(f, `❌ «${esc(f.name)}»: ${esc(e.message)}`, true);
       })
       .then(() => {
+        freeMem();
         s.pending--;
         if (!s.pending) s.t = setTimeout(() => status(id, s), 2000);
       });
@@ -334,7 +382,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (SS.get(id) !== s || s.pending || s.busy) return;
     const ok = s.files.filter(f => f.out);
     const n = ok.reduce((a, f) => a + f.out.length, 0);
-    const mbVal = (ok.reduce((a, f) => a + f.out.reduce((b, x) => b + x.size, 0), 0) / 1048576).toFixed(1);
+    const mbVal = (ok.reduce((a, f) => a + f.out.reduce((b, x) => b + (x.size || 0), 0), 0) / 1048576).toFixed(1);
     const errs = s.errs.splice(0);
     const head = (ok.length
       ? (s.multi ? `Tayyor ✓ ${ok.length} fayl = ${ok.length} bob (${s.num}-bobdan) · ${n} bo'lak (${mbVal} MB)` : `Tayyor ✓ ${ok.length} fayl → ${n} bo'lak (${mbVal} MB)`)
@@ -342,7 +390,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     say(id, head + (errs.length ? `\n⚠️ Xato: ${errs.map(esc).join("; ")}` : "") + (ok.length ? "\nYana fayl yuborishingiz yoki saqlashingiz mumkin." : "\nFaylni qayta yuboring yoki Google Drive havolasini tashlang."), ok.length ? SAVEKB : [[{ text: "Bekor ✕", callback_data: "cancel" }]]);
   }
 
-  // ---- R2 / Cloudinary ga yuklash va bazaga yozish ----
+  // ---- R2 / Cloudinary ga yuklash (agar PC allaqachon R2 ga yuklagan bo'lsa x.u tayyor bo'ladi) ----
   async function up(buf, bases) {
     if (store) return store.put("p/" + Date.now().toString(36) + "-" + crypto.randomBytes(6).toString("hex") + ".webp", buf, "image/webp");
     let err;
@@ -372,26 +420,30 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       const have = new Set((cur.chapters || []).map(c => c.num));
       todo.forEach(f => { if (have.has(f.n)) throw Error(`${f.n}-bob allaqachon mavjud`); });
       const bases = await bz();
-      if (!store && !bases.length) throw Error("Baza yo'q: R2 ni ulang yoki Admin paneli > Baza ga Cloudinary qo'shing");
+      if (!store && !bases.length && todo.some(f => f.out.some(x => !x.u))) throw Error("Baza yo'q: R2 ni ulang yoki Admin paneli > Baza ga Cloudinary qo'shing");
       for (const f of todo) {
         const n = f.n;
         const all = f.out;
-        const noteMsg = await say(id, `📤 ${n}-bob yuklanmoqda: 0/${all.length}`);
+        const noteMsg = await say(id, `📤 ${n}-bob saqlanmoqda: 0/${all.length}`);
         const urls = [];
         let k = 0, dn = 0, fail = null, last = 0;
         const worker = async () => {
           while (k < all.length && !fail) {
             const j = k++;
             try {
-              const buf = fs.readFileSync(all[j].p);
-              let u, er;
-              for (let t = 0; t < 3 && !u; t++) { try { u = await up(buf, bases); } catch (e) { er = e; } }
-              if (!u) throw er;
-              urls[j] = u;
+              if (all[j].u) {
+                urls[j] = all[j].u;
+              } else {
+                const buf = fs.readFileSync(all[j].p);
+                let u, er;
+                for (let t = 0; t < 3 && !u; t++) { try { u = await up(buf, bases); } catch (e) { er = e; } }
+                if (!u) throw er;
+                urls[j] = u;
+              }
               dn++;
               if (noteMsg && Date.now() - last > 3000) {
                 last = Date.now();
-                edit(id, noteMsg.message_id, `📤 ${n}-bob yuklanmoqda: ${dn}/${all.length}`);
+                edit(id, noteMsg.message_id, `📤 ${n}-bob saqlanmoqda: ${dn}/${all.length}`);
               }
             } catch (e) { fail = e; }
           }
@@ -419,28 +471,32 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const all = s.files.filter(f => f.out).sort((a, b) => a.mid - b.mid).flatMap(f => f.out);
     if (!all.length) return say(id, "Saqlash uchun tayyor fayl yo'q. Fayl yuboring.");
     s.busy = true;
-    const noteMsg = await say(id, `Yuklanmoqda: 0/${all.length}`);
+    const noteMsg = await say(id, `Saqlanmoqda: 0/${all.length}`);
     try {
       const cur = await M.findOne({ _id: s.mg._id });
       if (!cur) throw Error("Manga topilmadi");
       if ((cur.chapters || []).some(c => c.num == s.num)) throw Error(`${s.num}-bob allaqachon mavjud`);
       const bases = await bz();
-      if (!store && !bases.length) throw Error("Baza yo'q: R2 ni ulang yoki Admin paneli > Baza ga Cloudinary qo'shing");
+      if (!store && !bases.length && all.some(x => !x.u)) throw Error("Baza yo'q: R2 ni ulang yoki Admin paneli > Baza ga Cloudinary qo'shing");
       const urls = [];
       let k = 0, done = 0, fail = null, last = 0;
       const worker = async () => {
         while (k < all.length && !fail) {
           const i = k++;
           try {
-            const buf = fs.readFileSync(all[i].p);
-            let u, er;
-            for (let t = 0; t < 3 && !u; t++) { try { u = await up(buf, bases); } catch (e) { er = e; } }
-            if (!u) throw er;
-            urls[i] = u;
+            if (all[i].u) {
+              urls[i] = all[i].u;
+            } else {
+              const buf = fs.readFileSync(all[i].p);
+              let u, er;
+              for (let t = 0; t < 3 && !u; t++) { try { u = await up(buf, bases); } catch (e) { er = e; } }
+              if (!u) throw er;
+              urls[i] = u;
+            }
             done++;
             if (noteMsg && Date.now() - last > 3000) {
               last = Date.now();
-              edit(id, noteMsg.message_id, `Yuklanmoqda: ${done}/${all.length}`);
+              edit(id, noteMsg.message_id, `Saqlanmoqda: ${done}/${all.length}`);
             }
           } catch (e) { fail = e; }
         }
@@ -474,10 +530,11 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const n = s.num;
     const tag = s.vip ? "🔒 Obuna" : "🆓 Bepul";
     const limMb = Math.round(LIMIT / 1048576);
+    const modeInfo = pcOnline() ? "💻 <b>PC Worker online</b> (tezkor yuklash faol)" : "☁️ <b>Render rejimi</b> (kompyuter o'chiq)";
     if (s.multi) {
-      return say(id, `📚 <b>${esc(s.mg.title)}</b> — ko'p bob rejimi (${tag}): <b>${n}-bobdan</b> boshlanadi.\nEndi PDF fayllarni yuboring (yoki Drive havolalarini): har bir fayl alohida bob bo'ladi (1-fayl → ${n}-bob, 2-fayl → ${n + 1}-bob ...). Tugagach «Saqlash ✓» ni bosing.`);
+      return say(id, `📚 <b>${esc(s.mg.title)}</b> — ko'p bob rejimi (${tag}): <b>${n}-bobdan</b> boshlanadi.\n${modeInfo}\nEndi PDF fayllarni yuboring (yoki Drive havolalarini): har bir fayl alohida bob bo'ladi (1-fayl → ${n}-bob, 2-fayl → ${n + 1}-bob ...). Tugagach «Saqlash ✓» ni bosing.`);
     }
-    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b> (${tag})\nEndi PDF yoki rasmlarni yuboring (bir nechta fayl mumkin, yuborilgan tartibda qo'shiladi).\nSifat saqlansin desangiz rasmlarni «Fayl» (document) sifatida yuboring. Telegram orqali bittasi ${limMb} MB gacha; kattasi bo'lsa Google Drive havolasini yuboring («Havolasi bor har kim» ruxsati bilan).`);
+    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b> (${tag})\n${modeInfo}\nEndi PDF yoki rasmlarni yuboring (bir nechta fayl mumkin, yuborilgan tartibda qo'shiladi).\nTelegram orqali bittasi ${limMb} MB gacha; kattasi bo'lsa Google Drive havolasini yuboring.`);
   }
 
   // ================= OBUNA SOTIB OLISH =================
@@ -671,7 +728,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       await RLC.insertOne({ _id: crypto.randomBytes(6).toString("hex"), mid, src, title: (lines[0] || "").slice(0, 100), text: lines.slice(1).join(" ").slice(0, 300), likes: 0, views: 0, at: Date.now() });
       await say(id, `✅ Reels qo'shildi: <b>${esc(mg.title)}</b>`);
     } catch (e) { console.error("reel:", e.message); await say(id, "❌ Xato: " + esc(e.message)); }
-    finally { fs.rm(tmp, { force: true }, () => {}); }
+    finally { fs.rm(tmp, { force: true }, () => {}); freeMem(); }
   }
   async function reelLink(u) {
     const m = u.message;
@@ -779,7 +836,8 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (/^\/cancel/i.test(text)) { reset(id); return say(id, "Bekor qilindi. Havola kiriting."); }
     if (/^\/holat/i.test(text)) {
       const w = await tg("getWebhookInfo").catch(() => ({}));
-      return say(id, `RAM: ${mb()} MB · Limit: ${Math.round(LIMIT / 1048576)} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq · Sessiyalar: ${SS.size}\nWebhook: kutayotgan ${w.pending_update_count || 0}, oxirgi xato: ${esc(w.last_error_message || "yo'q")}`);
+      const pcSt = pcOnline() ? "🟢 Online (faol)" : "⚪️ O'chiq (Render rejimi)";
+      return say(id, `Rejim: ${pcSt}\nRAM: ${mb()} MB · Limit: ${Math.round(LIMIT / 1048576)} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq\nWebhook: kutayotgan ${w.pending_update_count || 0}, oxirgi xato: ${esc(w.last_error_message || "yo'q")}`);
     }
     if (m.document || m.photo) return onFile(id, s, m);
     if (!text) return;
@@ -800,6 +858,62 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return say(id, s.step == "link" ? "Havola kiriting." : s.step == "num" ? "Bob raqamini kiriting." : "PDF yoki rasm yuboring.");
   }
 
+  // ---- PC Worker API endpointlari (xavfsiz SECRET token bilan) ----
+  const wAuth = (q, r, n) => {
+    if (q.headers["x-worker-key"] !== SECRET) return r.sendStatus(403);
+    n();
+  };
+  app.post("/tg/worker/poll", wAuth, (q, r) => {
+    pcSeen = Date.now();
+    for (const job of pcJobs.values()) {
+      if (job.status === "queued") {
+        job.status = "running";
+        clearTimeout(job.t);
+        job.t = setTimeout(() => {
+          pcJobs.delete(job.id);
+          job.reject(new Error("Kompyuterda vaqt tugadi (10 daq)"));
+        }, 600000);
+        return r.json({
+          job: {
+            id: job.id,
+            cut: job.cut,
+            f: { chat: job.f.chat, mid: job.f.mid, fid: job.f.fid, did: job.f.did, kind: job.f.kind, name: job.f.name, size: job.f.size }
+          }
+        });
+      }
+    }
+    r.json({ job: null });
+  });
+  app.post("/tg/worker/progress", wAuth, (q, r) => {
+    pcSeen = Date.now();
+    const { id, text } = q.body || {};
+    const job = pcJobs.get(id);
+    if (job && text) note(job.f, text);
+    r.json({ ok: 1 });
+  });
+  app.post("/tg/worker/done", wAuth, (q, r) => {
+    pcSeen = Date.now();
+    const { id, pages } = q.body || {};
+    const job = pcJobs.get(id);
+    if (!job) return r.status(404).json({ error: "Job topilmadi" });
+    clearTimeout(job.t);
+    pcJobs.delete(id);
+    job.f.out = Array.isArray(pages) ? pages : [];
+    note(job.f, `✓ «${esc(job.f.name)}»: ${job.f.out.length} bo'lak (PC Worker)`, true);
+    job.resolve();
+    r.json({ ok: 1 });
+  });
+  app.post("/tg/worker/fail", wAuth, (q, r) => {
+    pcSeen = Date.now();
+    const { id, error } = q.body || {};
+    const job = pcJobs.get(id);
+    if (!job) return r.status(404).json({ error: "Job topilmadi" });
+    clearTimeout(job.t);
+    pcJobs.delete(id);
+    job.reject(new Error(error || "PC Worker xatosi"));
+    r.json({ ok: 1 });
+  });
+
   app.post("/tg/" + SECRET, (q, r) => {
     if (q.headers["x-telegram-bot-api-secret-token"] !== SECRET) return r.sendStatus(403);
     r.sendStatus(200);
@@ -812,7 +926,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     tg("setWebhook", { url: base.replace(/\/+$/, "") + "/tg/" + SECRET, secret_token: SECRET, allowed_updates: ["message", "callback_query"] })
       .then(() => {
         console.log("Telegram webhook o'rnatildi, adminlar:", ADMINS.size);
-        tell(`🔄 Bot ishga tushdi ✓ (Limit: ${Math.round(LIMIT / 1048576)} MB)`);
+        tell(`🔄 Bot ishga tushdi ✓ (Limit: ${Math.round(LIMIT / 1048576)} MB · Hybrid rejim)`);
       })
       .catch(e => console.error("setWebhook xato:", e.message));
   }
