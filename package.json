@@ -1,9 +1,9 @@
 {
   "name": "animanxwa-server",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node --expose-gc server.js"
   },
   "engines": {
     "node": ">=18"
