@@ -229,7 +229,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return Math.max(0.2, Math.min(MAXW / w, 3, Math.sqrt(PDFPX / (w * h)), 30000 / h));
   }
 
-  // ---- PC Worker orqali qayta ishlash ----
+// ---- PC Worker orqali qayta ishlash (uzilib qolsa 25 soniyada Render o'zi davom ettiradi) ----
   function dispatchToPC(s, f) {
     return new Promise((resolve, reject) => {
       const id = crypto.randomBytes(8).toString("hex");
@@ -239,12 +239,13 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         f,
         status: "queued",
         cut: s.mg.type != "Manga",
-        resolve,
-        reject,
-        t: setTimeout(() => {
-          pcJobs.delete(id);
-          reject(new Error("PC_TIMEOUT"));
-        }, 45000) // 45 soniyada PC olmasa Render o'zi davom ettiradi
+        resolve: v => { clearInterval(job.iv); pcJobs.delete(id); resolve(v); },
+        reject: e => { clearInterval(job.iv); pcJobs.delete(id); reject(e); },
+        iv: setInterval(() => {
+          if (!pcOnline()) {
+            job.reject(new Error("PC_LOST"));
+          }
+        }, 5000)
       };
       pcJobs.set(id, job);
       note(f, `💻 «${esc(f.name)}»: kompyuterga uzatildi, kutilmoqda...`, true);
@@ -312,14 +313,14 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     note(f, `✓ «${nm}»: ${f.out.length} bo'lak (${(f.out.reduce((a, x) => a + x.size, 0) / 1048576).toFixed(1)} MB)`, true);
   }
 
-  async function prep(s, f) {
+ async function prep(s, f) {
     if (pcOnline()) {
       try {
         await dispatchToPC(s, f);
         return;
       } catch (e) {
-        if (e.message !== "PC_TIMEOUT") throw e;
-        note(f, `⚠️ Kompyuter javob bermadi, Render serveri o'zi davom ettirmoqda...`, true);
+        if (e.message !== "PC_LOST") throw e;
+        note(f, `⚠️ Kompyuter bilan aloqa uzildi, Render serveri o'zi davom ettirmoqda...`, true);
       }
     }
     return prepLocal(s, f);
@@ -863,16 +864,11 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (q.headers["x-worker-key"] !== SECRET) return r.sendStatus(403);
     n();
   };
-  app.post("/tg/worker/poll", wAuth, (q, r) => {
+ app.post("/tg/worker/poll", wAuth, (q, r) => {
     pcSeen = Date.now();
     for (const job of pcJobs.values()) {
       if (job.status === "queued") {
         job.status = "running";
-        clearTimeout(job.t);
-        job.t = setTimeout(() => {
-          pcJobs.delete(job.id);
-          job.reject(new Error("Kompyuterda vaqt tugadi (10 daq)"));
-        }, 600000);
         return r.json({
           job: {
             id: job.id,
@@ -882,6 +878,8 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         });
       }
     }
+    r.json({ job: null });
+  });
     r.json({ job: null });
   });
   app.post("/tg/worker/progress", wAuth, (q, r) => {
