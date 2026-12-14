@@ -984,11 +984,8 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
     r.json({ job: null });
   });
-  app.post("/tg/worker/progress", wAuth, (q, r) => {
+  app.post("/tg/worker/ping", wAuth, (q, r) => {
     pcSeen = Date.now();
-    const { id, text } = q.body || {};
-    const job = pcJobs.get(id);
-    if (job && text) note(job.f, text);
     r.json({ ok: 1 });
   });
   app.post("/tg/worker/done", wAuth, (q, r) => {
