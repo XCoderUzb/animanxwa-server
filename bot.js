@@ -31,7 +31,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   // ---- PC Worker holati va navbati ----
   let pcSeen = 0;
   const pcOnline = () => Date.now() - pcSeen < 25000;
-  const pcJobs = new Map(); // jobId -> { id, s, f, status, resolve, reject, t }
+  const pcJobs = new Map();
 
   const tg = async (m, b) => {
     const r = await fetch(API + "/" + m, {
@@ -59,6 +59,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const esc = s => String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
   const slug = t => String(t).toLowerCase().replace(/[ʻ'’‘`]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   const SAVEKB = [[{ text: "Saqlash ✓", callback_data: "save" }, { text: "Bekor ✕", callback_data: "cancel" }]];
+
   const fresh = () => ({ step: "link", files: [], errs: [], q: Promise.resolve(), pending: 0, busy: false, dir: null, mg: null, num: null, t: null });
   const sess = id => { let s = SS.get(id); if (!s) SS.set(id, s = fresh()); return s; };
   const wipe = s => { clearTimeout(s.t); if (s.dir) fs.rm(s.dir, { recursive: true, force: true }, () => {}); };
@@ -67,7 +68,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (s) wipe(s);
     SS.delete(id);
     for (const [jid, j] of pcJobs) {
-      if (j.s === s) { clearTimeout(j.t); pcJobs.delete(jid); }
+      if (j.s === s) { clearInterval(j.iv); pcJobs.delete(jid); }
     }
   };
 
@@ -229,7 +230,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return Math.max(0.2, Math.min(MAXW / w, 3, Math.sqrt(PDFPX / (w * h)), 30000 / h));
   }
 
-// ---- PC Worker orqali qayta ishlash (uzilib qolsa 25 soniyada Render o'zi davom ettiradi) ----
+  // ---- PC Worker orqali qayta ishlash (uzilib qolsa 25 soniyada Render o'zi davom ettiradi) ----
   function dispatchToPC(s, f) {
     return new Promise((resolve, reject) => {
       const id = crypto.randomBytes(8).toString("hex");
@@ -242,9 +243,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         resolve: v => { clearInterval(job.iv); pcJobs.delete(id); resolve(v); },
         reject: e => { clearInterval(job.iv); pcJobs.delete(id); reject(e); },
         iv: setInterval(() => {
-          if (!pcOnline()) {
-            job.reject(new Error("PC_LOST"));
-          }
+          if (!pcOnline()) job.reject(new Error("PC_LOST"));
         }, 5000)
       };
       pcJobs.set(id, job);
@@ -313,7 +312,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     note(f, `✓ «${nm}»: ${f.out.length} bo'lak (${(f.out.reduce((a, x) => a + x.size, 0) / 1048576).toFixed(1)} MB)`, true);
   }
 
- async function prep(s, f) {
+  async function prep(s, f) {
     if (pcOnline()) {
       try {
         await dispatchToPC(s, f);
@@ -391,7 +390,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     say(id, head + (errs.length ? `\n⚠️ Xato: ${errs.map(esc).join("; ")}` : "") + (ok.length ? "\nYana fayl yuborishingiz yoki saqlashingiz mumkin." : "\nFaylni qayta yuboring yoki Google Drive havolasini tashlang."), ok.length ? SAVEKB : [[{ text: "Bekor ✕", callback_data: "cancel" }]]);
   }
 
-  // ---- R2 / Cloudinary ga yuklash (agar PC allaqachon R2 ga yuklagan bo'lsa x.u tayyor bo'ladi) ----
+  // ---- R2 / Cloudinary ga yuklash va bazaga yozish ----
   async function up(buf, bases) {
     if (store) return store.put("p/" + Date.now().toString(36) + "-" + crypto.randomBytes(6).toString("hex") + ".webp", buf, "image/webp");
     let err;
@@ -425,7 +424,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       for (const f of todo) {
         const n = f.n;
         const all = f.out;
-        const noteMsg = await say(id, `📤 ${n}-bob saqlanmoqda: 0/${all.length}`);
+        const noteMsg = await say(id, `📤 ${n}-bob yuklanmoqda: 0/${all.length}`);
         const urls = [];
         let k = 0, dn = 0, fail = null, last = 0;
         const worker = async () => {
@@ -444,7 +443,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
               dn++;
               if (noteMsg && Date.now() - last > 3000) {
                 last = Date.now();
-                edit(id, noteMsg.message_id, `📤 ${n}-bob saqlanmoqda: ${dn}/${all.length}`);
+                edit(id, noteMsg.message_id, `📤 ${n}-bob yuklanmoqda: ${dn}/${all.length}`);
               }
             } catch (e) { fail = e; }
           }
@@ -472,7 +471,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const all = s.files.filter(f => f.out).sort((a, b) => a.mid - b.mid).flatMap(f => f.out);
     if (!all.length) return say(id, "Saqlash uchun tayyor fayl yo'q. Fayl yuboring.");
     s.busy = true;
-    const noteMsg = await say(id, `Saqlanmoqda: 0/${all.length}`);
+    const noteMsg = await say(id, `Yuklanmoqda: 0/${all.length}`);
     try {
       const cur = await M.findOne({ _id: s.mg._id });
       if (!cur) throw Error("Manga topilmadi");
@@ -497,7 +496,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
             done++;
             if (noteMsg && Date.now() - last > 3000) {
               last = Date.now();
-              edit(id, noteMsg.message_id, `Saqlanmoqda: ${done}/${all.length}`);
+              edit(id, noteMsg.message_id, `Yuklanmoqda: ${done}/${all.length}`);
             }
           } catch (e) { fail = e; }
         }
@@ -535,16 +534,32 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (s.multi) {
       return say(id, `📚 <b>${esc(s.mg.title)}</b> — ko'p bob rejimi (${tag}): <b>${n}-bobdan</b> boshlanadi.\n${modeInfo}\nEndi PDF fayllarni yuboring (yoki Drive havolalarini): har bir fayl alohida bob bo'ladi (1-fayl → ${n}-bob, 2-fayl → ${n + 1}-bob ...). Tugagach «Saqlash ✓» ni bosing.`);
     }
-    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b> (${tag})\n${modeInfo}\nEndi PDF yoki rasmlarni yuboring (bir nechta fayl mumkin, yuborilgan tartibda qo'shiladi).\nTelegram orqali bittasi ${limMb} MB gacha; kattasi bo'lsa Google Drive havolasini yuboring.`);
+    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b> (${tag})\n${modeInfo}\nEndi PDF yoki rasmlarni yuboring (bir nechta fayl mumkin, yuborilgan tartibda qo'shiladi).\nSifat saqlansin desangiz rasmlarni «Fayl» (document) sifatida yuboring. Telegram orqali bittasi ${limMb} MB gacha; kattasi bo'lsa Google Drive havolasini yuboring («Havolasi bor har kim» ruxsati bilan).`);
   }
 
-  // ================= OBUNA SOTIB OLISH =================
+  // ================= OBUNA VA TANGA SOTIB OLISH: chek qabul qilish va admin tasdiqlashi =================
   const TU = db && db.collection("tgusers");
   const PQ = db && db.collection("payreq");
   const SITEBASE = SITE || "https://zerion.uz";
   const p2 = n => String(n).padStart(2, "0");
   const fd = ts => { const d = new Date(ts + 5 * 36e5); return p2(d.getUTCDate()) + "." + p2(d.getUTCMonth() + 1) + "." + d.getUTCFullYear(); };
   const setSt = (id, st, extra) => TU.updateOne({ _id: id }, { $set: { st, ...(extra || {}) } });
+  const TARIFFS0 = [
+    { id: "t7", name: "7 kunlik test", price: 5000, coins: 500 },
+    { id: "t30", name: "1 oylik", price: 10000, coins: 1500 },
+    { id: "t60", name: "2 oylik", price: 18000, coins: 2500 },
+    { id: "t90", name: "3 oylik", price: 27000, coins: 5000 },
+    { id: "t180", name: "6 oylik", price: 55000, coins: 10000 },
+    { id: "t365", name: "1 yillik", price: 100000, coins: 22000 }
+  ];
+  const getTariffs = async () => { const d = await C.findOne({ _id: "coin" }); return (d && d.v && d.v.tariffs) || TARIFFS0; };
+  const money = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+  async function grantCoins(uid, n) {
+    const ACC = db.collection("acc");
+    const a = uid ? await ACC.findOne({ uid }) : null;
+    if (a) await ACC.updateOne({ _id: a._id }, { $inc: { "w.p": n } });
+    else await D.updateOne({ _id: uid }, { $inc: { cp: n } }, { upsert: true });
+  }
   const payCfg = async () => (await C.findOne({ _id: "pay" })) || {};
   async function sendPayInfo(id) {
     const c = await payCfg();
@@ -566,7 +581,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       const from = q.from.id;
       const data = q.data || "";
       const cid = q.message && q.message.chat.id;
-      if (!/^(paid|skip|g:|d:)/.test(data) || !cid) return false;
+      if (!/^(paid|skip|g:|gc:|d:|tf:)/.test(data) || !cid) return false;
       tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {});
       if (data == "paid") {
         await TU.updateOne({ _id: cid }, { $set: { st: "chek" }, $setOnInsert: { first: Date.now() } }, { upsert: true });
@@ -578,12 +593,36 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         if (t && t.st == "izoh") await finishReq(cid, t, "");
         return true;
       }
+      if (data.startsWith("tf:")) {
+        const tf = (await getTariffs()).find(x => x.id == data.slice(3));
+        if (data == "tf:_") { await sendPayInfo(cid); return true; }
+        if (!tf) { await say(cid, "Paket topilmadi, /start dan qayta boshlang."); return true; }
+        await TU.updateOne({ _id: cid }, { $set: { tf }, $setOnInsert: { first: Date.now() } }, { upsert: true });
+        await say(cid, `🪙 <b>${esc(tf.name)}</b>: ${tf.coins} tanga\nNarxi: <b>${money(tf.price)} so'm</b>\n\nPastdagi ma'lumot bo'yicha to'lov qiling, so'ng «To'ladim» ni bosing.`);
+        await sendPayInfo(cid);
+        return true;
+      }
       if (!ADMINS.has(String(from))) return true;
-      const rid = data.slice(2);
+      const rid = data.slice(data.startsWith("gc:") ? 3 : 2);
       const req = await PQ.findOne({ _id: rid });
       if (!req) { await say(cid, "So'rov topilmadi."); return true; }
       if (req.status != "new") {
         await say(cid, "Bu chek allaqachon ko'rib chiqilgan: " + (req.status == "done" ? "obuna berilgan ✅" : "bekor qilingan ✕"));
+        return true;
+      }
+      if (data.startsWith("gc:")) {
+        const n = (req.tf && req.tf.coins) || 0;
+        if (!n) { await say(cid, "Bu so'rovda paket yo'q."); return true; }
+        await grantCoins(req.uid, n);
+        await PQ.updateOne({ _id: rid }, { $set: { status: "done", coins: n, by: from, end: Date.now() } });
+        tg("editMessageReplyMarkup", { chat_id: cid, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+        await tg("sendMessage", {
+          chat_id: req.tg,
+          text: `Chekingiz qabul qilindi ✅\nHisobingizga <b>${n} tanga</b> qo'shildi 🪙`,
+          parse_mode: "HTML",
+          reply_markup: { inline_keyboard: [[{ text: "Ilovaga qaytish", url: SITEBASE + "/Profile" }]] }
+        }).catch(() => {});
+        await say(cid, `✅ Berildi: ${esc(req.name || "")} (ID ${req.uid}) — ${n} tanga.`);
         return true;
       }
       if (data.startsWith("g:")) {
@@ -636,7 +675,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const sm = /^\/start\s+Obuna_(\d{10,40})\s*$/i.exec(text);
     if (sm) {
       await TU.updateOne({ _id: id }, { $set: { uid: sm[1], name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" "), username: m.from.username || "", st: null, at: Date.now() }, $setOnInsert: { first: Date.now() } }, { upsert: true });
-      await sendPayInfo(id);
+      const tfs = await getTariffs();
+      await TU.updateOne({ _id: id }, { $unset: { tf: "" } });
+      await say(id, "🪙 <b>Tanga sotib olish</b>\nBitta tanga = bitta bob. Paketni tanlang:", [...tfs.map(x => [{ text: `${x.name} — ${x.coins} tanga — ${money(x.price)} so'm`, callback_data: "tf:" + x.id }]), [{ text: "To'lovni to'g'ridan-to'g'ri qilaman", callback_data: "tf:_" }]]);
       return true;
     }
     if (adm && /^\/tolov\b/i.test(text)) {
@@ -699,11 +740,11 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   async function finishReq(id, t, comment) {
     const rid = crypto.randomBytes(5).toString("hex");
     const d = t.uid ? await D.findOne({ _id: t.uid }) : null;
-    await PQ.insertOne({ _id: rid, tg: id, uid: t.uid || "", name: t.name || "", username: t.username || "", comment, status: "new", at: Date.now() });
+    await PQ.insertOne({ _id: rid, tf: t.tf || null, tg: id, uid: t.uid || "", name: t.name || "", username: t.username || "", comment, status: "new", at: Date.now() });
     await setSt(id, null);
-    await say(id, "Chekingiz qabul qilindi, 1-2 soatlarda hisobingizga obuna o'rnatib beriladi");
-    const cap = `🧾 Yangi chek\nFoydalanuvchi: ${t.name || "-"}${t.username ? " (@" + t.username + ")" : ""}\nTelegram ID: ${id}\nIlova ID: ${t.uid || "-"}\nHozirgi obuna: ${d && d.premium > Date.now() ? fd(d.premium) + " gacha" : "yo'q"}\nIzoh: ${comment || "-"}`;
-    const kb = { inline_keyboard: [[{ text: "Obuna berish", callback_data: "g:" + rid }, { text: "Bekor qilish", callback_data: "d:" + rid }]] };
+    await say(id, t.tf ? "Chekingiz qabul qilindi, 1-2 soatlarda hisobingizga tangalar qo'shib beriladi" : "Chekingiz qabul qilindi, 1-2 soatlarda hisobingizga obuna o'rnatib beriladi");
+    const cap = `🧾 Yangi chek\nFoydalanuvchi: ${t.name || "-"}${t.username ? " (@" + t.username + ")" : ""}\nTelegram ID: ${id}\nIlova ID: ${t.uid || "-"}\nHozirgi obuna: ${d && d.premium > Date.now() ? fd(d.premium) + " gacha" : "yo'q"}\n${t.tf ? "Paket: " + t.tf.name + " — " + t.tf.coins + " tanga — " + t.tf.price + " so'm\n" : ""}Izoh: ${comment || "-"}`;
+    const kb = { inline_keyboard: [...(t.tf ? [[{ text: `✅ ${t.tf.coins} tanga ber`, callback_data: "gc:" + rid }]] : []), [{ text: "Obuna berish (kun)", callback_data: "g:" + rid }, { text: "Bekor qilish", callback_data: "d:" + rid }]] };
     for (const a of ADMINS) {
       tg("copyMessage", { chat_id: a, from_chat_id: id, message_id: t.cm, caption: cap.slice(0, 1000), reply_markup: kb })
         .catch(e => { console.error("chek:", e.message); say(a, cap, kb.inline_keyboard); });
@@ -838,7 +879,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (/^\/holat/i.test(text)) {
       const w = await tg("getWebhookInfo").catch(() => ({}));
       const pcSt = pcOnline() ? "🟢 Online (faol)" : "⚪️ O'chiq (Render rejimi)";
-      return say(id, `Rejim: ${pcSt}\nRAM: ${mb()} MB · Limit: ${Math.round(LIMIT / 1048576)} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq\nWebhook: kutayotgan ${w.pending_update_count || 0}, oxirgi xato: ${esc(w.last_error_message || "yo'q")}`);
+      return say(id, `Rejim: ${pcSt}\nRAM: ${mb()} MB · Limit: ${Math.round(LIMIT / 1048576)} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq · Sessiyalar: ${SS.size}\nWebhook: kutayotgan ${w.pending_update_count || 0}, oxirgi xato: ${esc(w.last_error_message || "yo'q")}`);
     }
     if (m.document || m.photo) return onFile(id, s, m);
     if (!text) return;
@@ -864,7 +905,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (q.headers["x-worker-key"] !== SECRET) return r.sendStatus(403);
     n();
   };
- app.post("/tg/worker/poll", wAuth, (q, r) => {
+  app.post("/tg/worker/poll", wAuth, (q, r) => {
     pcSeen = Date.now();
     for (const job of pcJobs.values()) {
       if (job.status === "queued") {
@@ -880,8 +921,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
     r.json({ job: null });
   });
-    r.json({ job: null });
-  });
   app.post("/tg/worker/progress", wAuth, (q, r) => {
     pcSeen = Date.now();
     const { id, text } = q.body || {};
@@ -894,7 +933,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const { id, pages } = q.body || {};
     const job = pcJobs.get(id);
     if (!job) return r.status(404).json({ error: "Job topilmadi" });
-    clearTimeout(job.t);
+    clearInterval(job.iv);
     pcJobs.delete(id);
     job.f.out = Array.isArray(pages) ? pages : [];
     note(job.f, `✓ «${esc(job.f.name)}»: ${job.f.out.length} bo'lak (PC Worker)`, true);
@@ -906,7 +945,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const { id, error } = q.body || {};
     const job = pcJobs.get(id);
     if (!job) return r.status(404).json({ error: "Job topilmadi" });
-    clearTimeout(job.t);
+    clearInterval(job.iv);
     pcJobs.delete(id);
     job.reject(new Error(error || "PC Worker xatosi"));
     r.json({ ok: 1 });
