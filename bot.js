@@ -984,34 +984,24 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
     r.json({ job: null });
   });
-  app.post("/tg/worker/ping", wAuth, (q, r) => {
+app.post("/tg/worker/ping", wAuth, (q, r) => {
     pcSeen = Date.now();
     r.json({ ok: 1 });
   });
-  app.post("/tg/worker/done", wAuth, (q, r) => {
+  app.post("/tg/worker/progress", wAuth, (q, r) => {
     pcSeen = Date.now();
-    const { id, pages, savedPath } = q.body || {};
+    const { id, text } = q.body || {};
     const job = pcJobs.get(id);
-    if (!job) return r.status(404).json({ error: "Job topilmadi" });
-    clearInterval(job.iv);
-    pcJobs.delete(id);
-    if (job.mode === "raw") {
-      note(job.f, `✅ «${esc(job.f.name)}» kompyuterga saqlandi!\n📂 <code>${esc(savedPath || "yuklanganlar")}</code>`, true);
-    } else {
-      job.f.out = Array.isArray(pages) ? pages : [];
-      note(job.f, `✓ «${esc(job.f.name)}»: ${job.f.out.length} bo'lak (PC Worker)`, true);
-    }
-    job.resolve();
+    if (job && text) note(job.f, text);
     r.json({ ok: 1 });
   });
-  app.post("/tg/worker/fail", wAuth, (q, r) => {
+  app.post("/tg/worker/done", wAuth, (q, r) => { 
+  });
+  app.post("/tg/worker/progress", wAuth, (q, r) => {
     pcSeen = Date.now();
-    const { id, error } = q.body || {};
+    const { id, text } = q.body || {};
     const job = pcJobs.get(id);
-    if (!job) return r.status(404).json({ error: "Job topilmadi" });
-    clearInterval(job.iv);
-    pcJobs.delete(id);
-    job.reject(new Error(error || "PC Worker xatosi"));
+    if (job && text) note(job.f, text);
     r.json({ ok: 1 });
   });
 
