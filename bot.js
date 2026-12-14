@@ -230,7 +230,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return Math.max(0.2, Math.min(MAXW / w, 3, Math.sqrt(PDFPX / (w * h)), 30000 / h));
   }
 
-  // ---- PC Worker orqali qayta ishlash (uzilib qolsa 25 soniyada Render o'zi davom ettiradi) ----
+  // ---- PC Worker orqali qayta ishlash ----
   function dispatchToPC(s, f) {
     return new Promise((resolve, reject) => {
       const id = crypto.randomBytes(8).toString("hex");
@@ -239,7 +239,8 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         s,
         f,
         status: "queued",
-        cut: s.mg.type != "Manga",
+        mode: f.raw ? "raw" : "chapter",
+        cut: f.raw ? false : (s.mg && s.mg.type != "Manga"),
         resolve: v => { clearInterval(job.iv); pcJobs.delete(id); resolve(v); },
         reject: e => { clearInterval(job.iv); pcJobs.delete(id); reject(e); },
         iv: setInterval(() => {
@@ -313,6 +314,11 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   }
 
   async function prep(s, f) {
+    if (f.raw) {
+      if (!pcOnline()) throw Error("Kompyuter (PC Worker) offline! Avval kompyuterda pc-worker.js ni yoqing.");
+      await dispatchToPC(s, f);
+      return;
+    }
     if (pcOnline()) {
       try {
         await dispatchToPC(s, f);
@@ -325,10 +331,49 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return prepLocal(s, f);
   }
 
+  // ---- To'g'ridan-to'g'ri kompyuterga fayl yuklash (/yuklash) ----
+  async function onRawDownload(id, s, m) {
+    if (!pcOnline()) {
+      return say(id, "⚪️ <b>Kompyuter (PC Worker) ulanmagan!</b>\nAvval kompyuterda <code>pc-worker.js</code> ni yoqing, keyin faylni tashlang.");
+    }
+    let fid, name, size, kind;
+    if (m.photo) {
+      const p = m.photo[m.photo.length - 1];
+      fid = p.file_id;
+      size = p.file_size || 0;
+      name = `rasm_${Date.now()}.jpg`;
+      kind = "raw";
+    } else if (m.video) {
+      fid = m.video.file_id;
+      size = m.video.file_size || 0;
+      name = m.video.file_name || `video_${Date.now()}.mp4`;
+      kind = "raw";
+    } else if (m.audio) {
+      fid = m.audio.file_id;
+      size = m.audio.file_size || 0;
+      name = m.audio.file_name || `audio_${Date.now()}.mp3`;
+      kind = "raw";
+    } else {
+      const d = m.document;
+      fid = d.file_id;
+      size = d.file_size || 0;
+      name = d.file_name || `fayl_${Date.now()}`;
+      kind = "raw";
+    }
+    if (size > LIMIT) return say(id, `❌ «${esc(name)}» ${Math.round(LIMIT / 1048576)} MB dan katta.`);
+    const f = { chat: id, mid: m.message_id, fid, name, kind, size, raw: true };
+    const r = await say(id, `📥 «${esc(name)}» kompyuterga yuklash navbatiga qo'shildi...`);
+    f.pm = r && r.message_id;
+    s.q = s.q.then(() => prep(s, f)).catch(e => {
+      note(f, `❌ «${esc(name)}»: ${esc(e.message)}`, true);
+    });
+  }
+
   // ---- fayl qabul qilish ----
   async function onFile(id, s, m) {
+    if (s.step === "pc_dl") return onRawDownload(id, s, m);
     if (s.step != "files") {
-      return say(id, s.step == "num" ? "Avval bob raqamini kiriting." : s.step == "vip" ? "Avval bob turini tanlang: «Obuna» yoki «Bepul» (yuqoridagi tugmalar)." : "Avval havola kiriting.");
+      return say(id, s.step == "num" ? "Avval bob raqamini kiriting." : s.step == "vip" ? "Avval bob turini tanlang: «Obuna» yoki «Bepul» (yuqoridagi tugmalar)." : "Avval havola kiriting (yoki kompyuterga fayl yuklash uchun /yuklash bosing).");
     }
     let fid, name, size, kind;
     if (m.photo && !s.warnedPhoto) {
@@ -537,7 +582,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b> (${tag})\n${modeInfo}\nEndi PDF yoki rasmlarni yuboring (bir nechta fayl mumkin, yuborilgan tartibda qo'shiladi).\nSifat saqlansin desangiz rasmlarni «Fayl» (document) sifatida yuboring. Telegram orqali bittasi ${limMb} MB gacha; kattasi bo'lsa Google Drive havolasini yuboring («Havolasi bor har kim» ruxsati bilan).`);
   }
 
-  // ================= OBUNA VA TANGA SOTIB OLISH: chek qabul qilish va admin tasdiqlashi =================
+  // ================= OBUNA VA TANGA SOTIB OLISH =================
   const TU = db && db.collection("tgusers");
   const PQ = db && db.collection("payreq");
   const SITEBASE = SITE || "https://zerion.uz";
@@ -823,6 +868,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (!m || m.chat.type !== "private" || !m.from || !ADMINS.has(String(m.from.id))) return false;
     const id = m.chat.id;
     const text = (m.text || "").trim();
+    if (/^\/yuklash/i.test(text)) return false;
+    const sCur = SS.get(id);
+    if (sCur && sCur.step === "pc_dl") return false;
     const vid = m.video || (m.document && /^video\//.test(m.document.mime_type || "") ? m.document : null);
     if (vid && !SS.has(id)) {
       if ((vid.file_size || 0) > LIMIT) {
@@ -874,17 +922,31 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const text = (m.text || "").trim();
     const s = sess(id);
     if (s.busy) return say(id, "Jarayon ketmoqda, tugashini kuting...");
-    if (/^\/start/i.test(text)) { reset(id); return say(id, "Salom admin - havola kiriting"); }
+    if (/^\/start/i.test(text)) { reset(id); return say(id, "Salom admin - havola kiriting (yoki kompyuterga fayl yuklash uchun /yuklash bosing)"); }
     if (/^\/cancel/i.test(text)) { reset(id); return say(id, "Bekor qilindi. Havola kiriting."); }
+    if (/^\/yuklash/i.test(text)) {
+      wipe(s);
+      SS.set(id, Object.assign(fresh(), { step: "pc_dl" }));
+      const pcSt = pcOnline() ? "🟢 Online (tayyor)" : "⚪️ Offline (avval kompyuterda pc-worker.js ni yoqing)";
+      return say(id, `💻 <b>Kompyuterga to'g'ridan-to'g'ri yuklash rejimi</b>\nHolat: ${pcSt}\n\nIstalgan fayl (PDF, rasm, video, arxiv — ${Math.round(LIMIT / 1048576)} MB gacha) yoki Google Drive havolasini tashlang — u to'g'ridan-to'g'ri kompyuteringizdagi <code>yuklanganlar</code> papkasiga saqlanadi.\nChiqish uchun: /cancel`);
+    }
     if (/^\/holat/i.test(text)) {
       const w = await tg("getWebhookInfo").catch(() => ({}));
       const pcSt = pcOnline() ? "🟢 Online (faol)" : "⚪️ O'chiq (Render rejimi)";
       return say(id, `Rejim: ${pcSt}\nRAM: ${mb()} MB · Limit: ${Math.round(LIMIT / 1048576)} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq · Sessiyalar: ${SS.size}\nWebhook: kutayotgan ${w.pending_update_count || 0}, oxirgi xato: ${esc(w.last_error_message || "yo'q")}`);
     }
-    if (m.document || m.photo) return onFile(id, s, m);
+    if (m.document || m.photo || m.video || m.audio) return onFile(id, s, m);
     if (!text) return;
     const dids = [...text.matchAll(DRIVE)].map(x => x[1]);
     if (dids.length) {
+      if (s.step === "pc_dl") {
+        if (!pcOnline()) return say(id, "⚪️ Kompyuter offline! Avval pc-worker.js ni yoqing.");
+        return dids.forEach((d, i) => {
+          const f = { chat: id, mid: m.message_id + i / 100, did: d, name: `Drive_${d.slice(0, 8)}`, kind: "drive", raw: true };
+          say(id, `📥 Drive fayl kompyuterga yuklash navbatiga qo'shildi...`).then(r => { f.pm = r && r.message_id; });
+          s.q = s.q.then(() => prep(s, f)).catch(e => note(f, `❌ Xato: ${esc(e.message)}`, true));
+        });
+      }
       if (s.step != "files") return say(id, s.step == "num" ? "Avval bob raqamini kiriting." : s.step == "vip" ? "Avval bob turini tanlang: «Obuna» yoki «Bepul» (yuqoridagi tugmalar)." : "Avval havola kiriting.");
       return dids.forEach((d, i) => enqueue(id, s, { mid: m.message_id + i / 100, did: d, name: "Drive fayl", kind: "drive", out: null }));
     }
@@ -897,7 +959,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
     if (/(manga|manhwa|manhua|novella)\/|[?&]s=/i.test(text)) return say(id, "Manga topilmadi. Havolani tekshiring.");
     if (/^\d+([.,]\d+)?$/.test(text)) return setNum(id, s, text);
-    return say(id, s.step == "link" ? "Havola kiriting." : s.step == "num" ? "Bob raqamini kiriting." : "PDF yoki rasm yuboring.");
+    return say(id, s.step == "pc_dl" ? "Kompyuterga yuklash uchun fayl yoki Drive havolasini tashlang (chiqish: /cancel)." : s.step == "link" ? "Havola kiriting (yoki /yuklash)." : s.step == "num" ? "Bob raqamini kiriting." : "PDF yoki rasm yuboring.");
   }
 
   // ---- PC Worker API endpointlari (xavfsiz SECRET token bilan) ----
@@ -913,6 +975,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         return r.json({
           job: {
             id: job.id,
+            mode: job.mode || "chapter",
             cut: job.cut,
             f: { chat: job.f.chat, mid: job.f.mid, fid: job.f.fid, did: job.f.did, kind: job.f.kind, name: job.f.name, size: job.f.size }
           }
@@ -930,13 +993,17 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   });
   app.post("/tg/worker/done", wAuth, (q, r) => {
     pcSeen = Date.now();
-    const { id, pages } = q.body || {};
+    const { id, pages, savedPath } = q.body || {};
     const job = pcJobs.get(id);
     if (!job) return r.status(404).json({ error: "Job topilmadi" });
     clearInterval(job.iv);
     pcJobs.delete(id);
-    job.f.out = Array.isArray(pages) ? pages : [];
-    note(job.f, `✓ «${esc(job.f.name)}»: ${job.f.out.length} bo'lak (PC Worker)`, true);
+    if (job.mode === "raw") {
+      note(job.f, `✅ «${esc(job.f.name)}» kompyuterga saqlandi!\n📂 <code>${esc(savedPath || "yuklanganlar")}</code>`, true);
+    } else {
+      job.f.out = Array.isArray(pages) ? pages : [];
+      note(job.f, `✓ «${esc(job.f.name)}»: ${job.f.out.length} bo'lak (PC Worker)`, true);
+    }
     job.resolve();
     r.json({ ok: 1 });
   });
