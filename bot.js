@@ -30,7 +30,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
 
   // ---- PC Worker holati va navbati ----
   let pcSeen = 0;
-  const pcOnline = () => Date.now() - pcSeen < 25000;
+  const pcOnline = () => Date.now() - pcSeen < 40000;
   const pcJobs = new Map();
 
   const tg = async (m, b) => {
