@@ -13,6 +13,16 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
   const settingsCol = db.collection("tarjima_sozlamalari");
   const trSess = new Map();
 
+  const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+
+  function isActive(chatId) {
+    return trSess.has(String(chatId));
+  }
+
+  function cancel(chatId) {
+    return trSess.delete(String(chatId));
+  }
+
   async function getApis() {
     return apiCol.find({}).sort({ createdAt: 1 }).toArray();
   }
@@ -41,7 +51,7 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
 
     const text =
       `⚙️ <b>Tarjima sozlamalari</b> (GitHub Actions 7GB RAM)\n\n` +
-      `🔹 <b>Hozirgi tarjimon:</b> ${activeName}\n` +
+      `🔹 <b>Hozirgi tarjimon:</b> ${esc(activeName)}\n` +
       `🔹 <b>Rasm (watermark):</b> ${s.watermarkEnabled ? "Yoqilgan ✅" : "O'chirilgan ❌"}\n` +
       `🔹 <b>Saqlangan API'lar:</b> ${apis.length} ta`;
 
@@ -62,7 +72,7 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
         text,
         parse_mode: "HTML",
         reply_markup: kb
-      });
+      }).catch(() => {});
     }
     return tg("sendMessage", { chat_id: chatId, text, parse_mode: "HTML", reply_markup: kb });
   }
@@ -94,15 +104,16 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
       text,
       parse_mode: "HTML",
       reply_markup: { inline_keyboard: rows }
-    });
+    }).catch(() => {});
   }
 
   async function sendImgSettingsMenu(chatId, messageId) {
     const s = await getActiveSettings();
+    const exists = s.watermarkPath && fs.existsSync(s.watermarkPath);
     const text =
       `🖼 <b>Rasm (Watermark) sozlamalari</b>\n\n` +
       `Holati: <b>${s.watermarkEnabled ? "Yoqilgan ✅" : "O'chirilgan ❌"}</b>\n` +
-      `Fayl: <code>${s.watermarkPath ? path.basename(s.watermarkPath) : "yo'q"}</code>`;
+      `Fayl: <code>${exists ? esc(path.basename(s.watermarkPath)) : "yo'q (qayta yuklang)"}</code>`;
 
     const kb = {
       inline_keyboard: [
@@ -120,10 +131,9 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
       text,
       parse_mode: "HTML",
       reply_markup: kb
-    });
+    }).catch(() => {});
   }
 
-  // ---- GitHub Actions (workflow_dispatch) ni ishga tushirish ----
   async function triggerGitHubTranslate(chatId, fileMeta, originalFileName) {
     const ghToken = process.env.GH_TOKEN;
     if (!ghToken) {
@@ -175,8 +185,8 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
     return say(
       chatId,
       `📤 <b>GitHub Actions (7 GB RAM)</b> ga yuborildi!\n` +
-        `Fayl: <b>${originalFileName}</b>\n` +
-        `API: <code>${activeApi.name}</code>\n` +
+        `Fayl: <b>${esc(originalFileName)}</b>\n` +
+        `API: <code>${esc(activeApi.name)}</code>\n` +
         `Render RAM sarflanmaydi — tayyor bo'lgach <code>Tayor</code> sarlavhasi bilan yuboriladi.`
     );
   }
@@ -187,11 +197,11 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
       const data = cq.data || "";
       if (!data.startsWith("tr_")) return false;
 
-      const chatId = cq.message.chat.id;
-      const msgId = cq.message.message_id;
-      if (!ADMINS.has(String(cq.from.id))) return true;
+      const chatId = cq.message?.chat?.id;
+      const msgId = cq.message?.message_id;
+      if (!chatId || !ADMINS.has(String(cq.from.id))) return true;
 
-      await tg("answerCallbackQuery", { callback_query_id: cq.id });
+      await tg("answerCallbackQuery", { callback_query_id: cq.id }).catch(() => {});
 
       if (data === "tr_apis" || data === "tr_pick_api") {
         await sendApiListMenu(chatId, msgId);
@@ -205,14 +215,14 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
         await sendImgSettingsMenu(chatId, msgId);
       } else if (data === "tr_upload_wm") {
         trSess.set(String(chatId), { step: "await_wm_image" });
-        await say(chatId, "📤 PDF sahifalariga qo'yiladigan rasm (logo) ni yuboring.");
+        await say(chatId, "📤 PDF sahifalariga qo'yiladigan rasm (logo) ni yuboring. Bekor qilish: /stop");
       } else if (data === "tr_add_api") {
         trSess.set(String(chatId), { step: "await_new_api" });
         await say(
           chatId,
           `➕ <b>Yangi API qo'shish</b>\n\n` +
             `Format:\n<code>Nomi | Provayder | Endpoint_URL | API_KALIT | Model(ixtiyoriy)</code>\n\n` +
-            `Provayderlar: <code>gemini</code>, <code>openrouter</code>, <code>groq</code>, <code>torii</code>`
+            `Provayderlar: <code>gemini</code>, <code>openrouter</code>, <code>groq</code>, <code>torii</code>\nBekor qilish: /stop`
         );
       } else if (data.startsWith("tr_set_api:")) {
         const id = data.split(":")[1];
@@ -220,7 +230,9 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
         await sendSettingsMenu(chatId, msgId);
       } else if (data.startsWith("tr_del_api:")) {
         const id = data.split(":")[1];
-        await apiCol.deleteOne({ _id: new ObjectId(id) });
+        if (ObjectId.isValid(id)) {
+          await apiCol.deleteOne({ _id: new ObjectId(id) });
+        }
         await sendApiListMenu(chatId, msgId);
       }
       return true;
@@ -250,7 +262,11 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
       return true;
     }
 
-    if (sess?.step === "await_new_api" && text.includes("|")) {
+    if (sess?.step === "await_new_api") {
+      if (!text.includes("|")) {
+        await say(chatId, "⚠️ Format noto'g'ri! <code>Nomi | Provayder | Endpoint_URL | API_KALIT | Model</code> ko'rinishida yuboring (yoki /stop).");
+        return true;
+      }
       const [name, provider, endpoint, key, model] = text.split("|").map(x => x.trim());
       if (!name || !key) {
         await say(chatId, "⚠️ Format noto'g'ri! Nomi va kalit shart.");
@@ -266,7 +282,7 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
       });
       await updateSettings({ activeApiId: String(inserted.insertedId) });
       trSess.delete(String(chatId));
-      await say(chatId, `✅ <b>${name}</b> saqlandi va hozirgi tarjimon qilib tanlandi!`);
+      await say(chatId, `✅ <b>${esc(name)}</b> saqlandi va hozirgi tarjimon qilib tanlandi!`);
       return true;
     }
 
@@ -295,7 +311,7 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
       try {
         await triggerGitHubTranslate(chatId, fileMeta, fileMeta.name);
       } catch (err) {
-        await say(chatId, `❌ Xato: ${err.message}`);
+        await say(chatId, `❌ Xato: ${esc(err.message)}`);
       }
       return true;
     }
@@ -303,5 +319,5 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
     return false;
   }
 
-  return { handleUpdate };
+  return { handleUpdate, isActive, cancel };
 };
