@@ -27,7 +27,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const CUT = 1500;
   const LIMIT = (HAS_MT ? 500 : 20) * 1024 * 1024;
   const SS = new Map();
-  const translator = require("./translator")({ tg, say, edit, db, ADMINS, dlToFile });
 
   // ---- PC Worker holati va navbati ----
   let pcSeen = 0;
@@ -120,6 +119,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       freeMem();
     }
   }
+
+  // ---- Alohida Tarjimon moduli (1-QATOR: shu yerda hamma kerakli funksiyalar tayyor) ----
+  const translator = require("./translator")({ tg, say, edit, db, ADMINS, dlToFile });
 
   // ---- havoladan manga topish ----
   async function findManga(text) {
@@ -894,6 +896,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   }
 
   async function handle(u) {
+    // 2-QATOR: Tarjima buyruqlari (/tarjima, /tarjima_sozlash va tr_ tugmalar)
+    if (await translator.handleUpdate(u).catch(e => (console.error("translator:", e), false))) return;
+
     if (await reelLink(u).catch(e => (console.error("reelLink:", e), false))) return;
     if (await reelHandle(u).catch(e => (console.error("reel:", e), false))) return;
     if (await payHandle(u).catch(e => (console.error("pay:", e), false))) return;
@@ -985,7 +990,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
     r.json({ job: null });
   });
-app.post("/tg/worker/ping", wAuth, (q, r) => {
+  app.post("/tg/worker/ping", wAuth, (q, r) => {
     pcSeen = Date.now();
     r.json({ ok: 1 });
   });
@@ -996,13 +1001,17 @@ app.post("/tg/worker/ping", wAuth, (q, r) => {
     if (job && text) note(job.f, text);
     r.json({ ok: 1 });
   });
-  app.post("/tg/worker/done", wAuth, (q, r) => { 
-  });
-  app.post("/tg/worker/progress", wAuth, (q, r) => {
+  app.post("/tg/worker/done", wAuth, (q, r) => {
     pcSeen = Date.now();
-    const { id, text } = q.body || {};
+    const { id, out, error } = q.body || {};
     const job = pcJobs.get(id);
-    if (job && text) note(job.f, text);
+    if (job) {
+      if (error) job.reject(new Error(error));
+      else {
+        if (out) job.f.out = out;
+        job.resolve(true);
+      }
+    }
     r.json({ ok: 1 });
   });
 
