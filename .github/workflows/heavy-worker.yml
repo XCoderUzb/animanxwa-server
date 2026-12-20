@@ -19,6 +19,21 @@ on:
         description: "Fayl nomi"
         required: true
         type: string
+      manga_id:
+        description: "Manga ID (upload uchun)"
+        required: false
+        default: ""
+        type: string
+      chapter_num:
+        description: "Bob raqami (upload uchun)"
+        required: false
+        default: "0"
+        type: string
+      vip_flag:
+        description: "VIP 1 yoki 0 (upload uchun)"
+        required: false
+        default: "0"
+        type: string
 
 jobs:
   run-worker:
@@ -40,8 +55,12 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           MONGO_URI: ${{ secrets.MONGO_URI }}
+          MONGO_DB_NAME: ${{ secrets.MONGO_DB_NAME }}
           TASK_TYPE: ${{ inputs.task_type }}
           CHAT_ID: ${{ inputs.chat_id }}
           FILE_URL: ${{ inputs.file_url }}
           FILE_NAME: ${{ inputs.file_name }}
+          MANGA_ID: ${{ inputs.manga_id }}
+          CHAPTER_NUM: ${{ inputs.chapter_num }}
+          VIP_FLAG: ${{ inputs.vip_flag }}
         run: node worker-action.js
