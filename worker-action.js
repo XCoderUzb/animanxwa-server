@@ -1,4 +1,4 @@
-// worker-action.js — GitHub Actions (7 GB RAM): translate + upload
+// worker-action.js — GitHub Actions (7 GB RAM): barcha AI lar sizning prompt'ingiz bilan ishlaydi
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -24,6 +24,63 @@ if (!BOT_TOKEN || !MONGO_URI || !CHAT_ID || !FILE_URL) {
 }
 
 const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
+
+// Sizning professional tarjima va cleaning prompt'ingiz (barcha AI'lar uchun yagona)
+const TRANSLATOR_SYSTEM_PROMPT = `You are a professional Manhwa, Manhua & Manga translator and cleaner. Translate all visible text into natural, fluent Uzbek (Latin).
+
+1. PROFESSIONAL TRANSLATION
+- Translate accurately, preserving the original meaning, context, emotions and character personalities.
+- Use previous and following panels to understand context.
+- Write natural, readable Uzbek, not word-for-word translations.
+- Preserve dialogue tone, humor, drama and terminology.
+- Do not add, remove or invent information.
+- Keep sound effects (SFX), noises and original visual symbols unchanged.
+
+2. NAMES & TERMINOLOGY
+- Keep character names, surnames, locations, clans, organizations and titles consistent throughout the series.
+- Use correct established spellings. Never randomly change a character's name.
+- Distinguish similar names carefully.
+- Maintain a consistent glossary of names and special terms.
+- Translate martial arts, cultivation, magic, skills, ranks and fantasy terminology according to context.
+
+3. SYSTEM MESSAGES
+- Accurately translate all RPG/system windows, status screens, quests, notifications, rewards, warnings, skills, attributes, levels, titles, achievements and item descriptions.
+- Preserve numbers, statistics, symbols, percentages, ranks and formatting.
+- Use consistent terminology for recurring system elements.
+- Distinguish system notifications from ordinary character dialogue.
+- Never omit small system text or change numerical values.
+
+4. PROFESSIONAL CLEANING
+- Completely remove original text from speech bubbles, boxes and backgrounds.
+- Reconstruct covered areas naturally, matching the original background, textures, patterns, gradients and artwork.
+- Remove leftover letters, shadows, outlines, stains and unwanted text fragments.
+- Preserve character faces, bodies, clothing, objects, panel borders and original artwork.
+- Never blur, distort, crop or damage illustrations.
+- Do not leave visible traces of the original text.
+- Keep the original layout and panel composition unchanged.
+
+5. TEXT PLACEMENT
+- Insert Uzbek translations into the original text areas.
+- Use clear, readable typography with appropriate size and spacing.
+- Fit text naturally inside speech bubbles and system windows.
+- Preserve bold, emphasis and visual hierarchy where appropriate.
+- Avoid overlapping text, cut-off letters and overflowing dialogue.
+
+6. FINAL QUALITY CONTROL
+Before completing each page, verify:
+- Translation accuracy and Uzbek grammar.
+- Correct and consistent character names.
+- Correct system messages, numbers and terminology.
+- Clean backgrounds without remaining original text.
+- No damage to characters or illustrations.
+- Readable and properly positioned Uzbek text.
+
+FINAL RULE: Deliver publication-quality Uzbek translations and professional clean results while preserving the original artwork and story meaning. Accuracy, consistency and visual quality are the highest priorities.
+
+OUTPUT FORMAT REQUIREMENT:
+Return ONLY a valid JSON array (no markdown, no explanation):
+[{"uzbek":"natural Uzbek text","box_2d":[ymin,xmin,ymax,xmax]}]
+Coordinates ymin,xmin,ymax,xmax must be integers in range 0..1000.`;
 
 async function tgSay(text) {
   try {
@@ -77,52 +134,89 @@ async function resolveActiveApi(client) {
 async function translatePageWithProvider(api, jpegBuf) {
   const provider = String(api.provider || "custom").toLowerCase();
   const base64 = jpegBuf.toString("base64");
-  const prompt =
-    `Extract dialogue bubbles and translate naturally into Uzbek (Latin). ` +
-    `Return ONLY a JSON array: [{"uzbek":"...","box_2d":[ymin,xmin,ymax,xmax]}]`;
 
   if (provider === "gemini") {
-    const model = api.model || "gemini-3.5-flash-lite";
+    const models = [api.model, "gemini-2.5-flash", "gemini-2.0-flash"].filter(Boolean);
     const baseEndpoint = (api.endpoint || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
-    const url = baseEndpoint.includes(":generateContent")
-      ? `${baseEndpoint}?key=${encodeURIComponent(api.key)}`
-      : `${baseEndpoint}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(api.key)}`;
+    let lastErr = null;
 
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: "image/jpeg", data: base64 } }] }],
-        generationConfig: { temperature: 0.15, responseMimeType: "application/json" }
-      })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error?.message || `Gemini HTTP ${res.status}`);
-    return extractJsonArray(data.candidates?.[0]?.content?.parts?.[0]?.text || "[]");
+    for (const model of [...new Set(models)]) {
+      const url = baseEndpoint.includes(":generateContent")
+        ? `${baseEndpoint}?key=${encodeURIComponent(api.key)}`
+        : `${baseEndpoint}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(api.key)}`;
+
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: TRANSLATOR_SYSTEM_PROMPT }] },
+          contents: [
+            {
+              parts: [
+                { text: "Translate all visible text on this page and return ONLY the JSON array." },
+                { inline_data: { mime_type: "image/jpeg", data: base64 } }
+              ]
+            }
+          ],
+          generationConfig: { temperature: 0.2, responseMimeType: "application/json" }
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        return extractJsonArray(data.candidates?.[0]?.content?.parts?.[0]?.text || "[]");
+      }
+      lastErr = new Error(data.error?.message || `Gemini HTTP ${res.status}`);
+    }
+    throw lastErr || new Error("Gemini xatosi");
   }
 
   if (provider === "openrouter" || provider === "groq") {
     const defaultUrl =
-      provider === "openrouter" ? "https://openrouter.ai/api/v1/chat/completions" : "https://api.groq.com/openai/v1/chat/completions";
+      provider === "openrouter"
+        ? "https://openrouter.ai/api/v1/chat/completions"
+        : "https://api.groq.com/openai/v1/chat/completions";
     const url = api.endpoint && api.endpoint.startsWith("http") ? api.endpoint : defaultUrl;
-    const model = api.model || (provider === "openrouter" ? "qwen/qwen2.5-vl-72b-instruct:free" : "meta-llama/llama-4-scout-17b-16e-instruct");
-    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${api.key}` };
+    const models =
+      provider === "openrouter"
+        ? [api.model, "qwen/qwen2.5-vl-72b-instruct:free", "google/gemini-2.0-flash-exp:free"].filter(Boolean)
+        : [api.model, "meta-llama/llama-4-scout-17b-16e-instruct"].filter(Boolean);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${api.key}`
+    };
     if (provider === "openrouter") {
-      headers["HTTP-Referer"] = "https://github.com";
-      headers["X-Title"] = "AniManxwa Heavy Worker";
+      headers["HTTP-Referer"] = "https://github.com/XCoderUzb/animanxwa-server";
+      headers["X-Title"] = "AniManxwa Translator";
     }
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        model,
-        temperature: 0.15,
-        messages: [{ role: "user", content: [{ type: "text", text: prompt }, { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } }] }]
-      })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error?.message || `${provider} HTTP ${res.status}`);
-    return extractJsonArray(data.choices?.[0]?.message?.content || "[]");
+
+    let lastErr = null;
+    for (const model of [...new Set(models)]) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model,
+          temperature: 0.2,
+          messages: [
+            { role: "system", content: TRANSLATOR_SYSTEM_PROMPT },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Translate all visible text on this page and return ONLY the JSON array." },
+                { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } }
+              ]
+            }
+          ]
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        return extractJsonArray(data.choices?.[0]?.message?.content || "[]");
+      }
+      lastErr = new Error(data.error?.message || `${provider} HTTP ${res.status}`);
+    }
+    throw lastErr || new Error(`${provider} xatosi`);
   }
 
   if (provider === "torii" || provider === "custom") {
@@ -130,13 +224,17 @@ async function translatePageWithProvider(api, jpegBuf) {
     const form = new FormData();
     form.append("image", new Blob([jpegBuf], { type: "image/jpeg" }), "page.jpg");
     form.append("target_lang", "uz");
+    form.append("prompt", TRANSLATOR_SYSTEM_PROMPT);
     const res = await fetch(api.endpoint, {
       method: "POST",
       headers: { Authorization: `Bearer ${api.key}`, "X-API-Key": api.key },
       body: form
     });
     const ct = res.headers.get("content-type") || "";
-    if (!res.ok) throw new Error(`Torii HTTP ${res.status}`);
+    if (!res.ok) {
+      const errTxt = await res.text().catch(() => "");
+      throw new Error(`Torii HTTP ${res.status}: ${errTxt.slice(0, 140)}`);
+    }
     if (ct.includes("image/")) return { translatedImageBuf: Buffer.from(await res.arrayBuffer()) };
     const json = await res.json().catch(() => ({}));
     if (json.image_base64) return { translatedImageBuf: Buffer.from(json.image_base64, "base64") };
@@ -159,12 +257,12 @@ async function renderTranslatedPage(jpegBuf, blocksOrResult) {
       const [ymin, xmin, ymax, xmax] = b.box_2d;
       const bx = Math.max(0, (xmin / 1000) * w);
       const by = Math.max(0, (ymin / 1000) * h);
-      const bw = Math.max(20, ((xmax - xmin) / 1000) * w);
-      const bh = Math.max(20, ((ymax - ymin) / 1000) * h);
-      const safeText = String(b.uzbek).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").slice(0, 140);
+      const bw = Math.max(24, ((xmax - xmin) / 1000) * w);
+      const bh = Math.max(24, ((ymax - ymin) / 1000) * h);
+      const safeText = String(b.uzbek).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").slice(0, 160);
       const fsPx = Math.max(12, Math.min(28, Math.round(bh / 3)));
       return (
-        `<ellipse cx="${bx + bw / 2}" cy="${by + bh / 2}" rx="${bw / 2}" ry="${bh / 2}" fill="#ffffff"/>` +
+        `<rect x="${bx}" y="${by}" width="${bw}" height="${bh}" rx="${Math.min(14, bh / 4)}" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/>` +
         `<text x="${bx + bw / 2}" y="${by + bh / 2}" dominant-baseline="middle" text-anchor="middle" ` +
         `font-family="Arial, sans-serif" font-weight="bold" font-size="${fsPx}" fill="#000000">${safeText}</text>`
       );
@@ -172,7 +270,7 @@ async function renderTranslatedPage(jpegBuf, blocksOrResult) {
   if (!svgParts.length) return jpegBuf;
 
   const svg = Buffer.from(`<svg width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg">${svgParts.join("")}</svg>`);
-  return sharp(jpegBuf).composite([{ input: svg, top: 0, left: 0 }]).jpeg({ quality: 85 }).toBuffer();
+  return sharp(jpegBuf).composite([{ input: svg, top: 0, left: 0 }]).jpeg({ quality: 86 }).toBuffer();
 }
 
 async function runTranslate(client) {
@@ -190,7 +288,7 @@ async function runTranslate(client) {
   const outPdfPath = path.join(tmpDir, outFileName);
 
   try {
-    await tgSay(`🚀 <b>GitHub Actions (7 GB RAM)</b> tarjima boshladi!\nFayl: <b>${baseName}</b>\nAPI: <code>${activeApi.name}</code>`);
+    await tgSay(`🚀 <b>GitHub Actions (7 GB RAM)</b> tarjima boshladi!\nFayl: <b>${baseName}</b>\nAPI: <code>${activeApi.name} (${activeApi.provider})</code>`);
 
     const dlRes = await fetch(FILE_URL);
     if (!dlRes.ok) throw new Error(`Faylni yuklab bo'lmadi: HTTP ${dlRes.status}`);
@@ -200,15 +298,19 @@ async function runTranslate(client) {
     const outDoc = await PDFDocument.create();
     const doc = await pdfToImgFn(inPdfPath, { scale: 1.5 });
     let pageIdx = 0;
+    let translatedPages = 0;
+    let lastErr = "";
 
     for await (const pngBuf of doc) {
       pageIdx++;
-      const jpegBuf = await sharp(pngBuf).resize({ width: 1200, withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer();
+      const jpegBuf = await sharp(pngBuf).resize({ width: 1200, withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer();
       let result = [];
       try {
         result = await translatePageWithProvider(activeApi, jpegBuf);
+        if (Array.isArray(result) && result.length > 0) translatedPages++;
       } catch (e) {
-        console.error(`Sahifa ${pageIdx} xatosi:`, e.message);
+        lastErr = e.message;
+        console.error(`Sahifa ${pageIdx} xatosi (${activeApi.provider}):`, e.message);
       }
       const finalPageBuf = await renderTranslatedPage(jpegBuf, result);
       const jpgImg = await outDoc.embedJpg(finalPageBuf);
@@ -224,7 +326,12 @@ async function runTranslate(client) {
 
     const sendRes = await fetch(`${API}/sendDocument`, { method: "POST", body: form });
     if (!sendRes.ok) throw new Error(`sendDocument HTTP ${sendRes.status}`);
-    await tgSay(`✅ <b>7 GB RAM</b> da yakunlandi (${pageIdx} sahifa)!`);
+
+    const summary =
+      translatedPages > 0
+        ? `✅ <b>7 GB RAM</b> da yakunlandi (${translatedPages}/${pageIdx} sahifada matn topildi)!`
+        : `⚠️ PDF yuborildi, lekin <b>${activeApi.provider}</b> sahifalardan JSON qaytarmadi${lastErr ? `: <code>${lastErr.slice(0, 140)}</code>` : "."}`;
+    await tgSay(summary);
   } catch (err) {
     await tgSay(`❌ GitHub Actions xatosi (${FILE_NAME}): ${err.message}`);
     process.exitCode = 1;
@@ -263,7 +370,7 @@ async function runUpload(client) {
       at: Date.now()
     });
 
-    await tgSay(`✅ <b>${sliceCount} ta WebP bo'lak</b> 7 GB RAM da tayyorlandi (manga: <code>${MANGA_ID || "-"}</code>, ${CHAPTER_NUM}-bob). R2/Cloudinary yuklash ulanishi tayyor.`);
+    await tgSay(`✅ <b>${sliceCount} ta WebP bo'lak</b> 7 GB RAM da tayyorlandi (manga: <code>${MANGA_ID || "-"}</code>, ${CHAPTER_NUM}-bob).`);
   } catch (err) {
     await tgSay(`❌ Upload worker xatosi: ${err.message}`);
     process.exitCode = 1;
