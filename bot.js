@@ -1,5 +1,5 @@
 // Telegram bot: Smart Hybrid (PC Worker / GitHub Actions 7GB RAM / Render)
-// Limit: 2 GB gacha | Faqat R2 (Cloudinary olib tashlandi)
+// Limit: 2 GB gacha | Faqat R2 | PDF yuklash 100% GitHub Actions
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -30,10 +30,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const MAXB = 1.6e6;
   const PDFPX = +process.env.PDF_MAXPX || 16e6;
   const CUT = 1500;
-  const LIMIT = 2 * 1024 * 1024 * 1024; // 2 GB
+  const LIMIT = 2 * 1024 * 1024 * 1024;
   const SS = new Map();
 
-  // ---- PC Worker holati va navbati ----
   let pcSeen = 0;
   const pcOnline = () => Date.now() - pcSeen < 40000;
   const pcJobs = new Map();
@@ -77,7 +76,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
   };
 
-  // ---- RAM tozalash va jarayon xabari ----
   const mb = () => Math.round(process.memoryUsage().rss / 1048576);
   const freeMem = () => { if (global.gc) { try { global.gc(); } catch (e) {} } };
   const note = (f, text, force) => {
@@ -91,7 +89,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   process.on("unhandledRejection", e => { console.error("unhandledRejection:", e); tell("⚠️ Server xatosi: " + esc(e && e.message || e)); });
   process.on("uncaughtException", e => { console.error("uncaughtException:", e); tell("⚠️ Server xatosi: " + esc(e && e.message || e)); });
 
-  // ---- MTProto (katta fayllarni yuklash) ----
   async function dlToFile(f, dest) {
     if (f.size && f.size <= 20 * 1024 * 1024) {
       try {
@@ -131,52 +128,49 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
   }
 
-  // ---- GitHub Actions (7 GB RAM) ga upload vazifasini yuborish ----
   async function dispatchUploadToGitHub(s, f) {
-  const ghToken = process.env.GH_TOKEN;
-  if (!ghToken) throw new Error("GH_TOKEN yo'q");
-  if (!f.fid) throw new Error("file_id yo'q");
+    const ghToken = process.env.GH_TOKEN;
+    if (!ghToken) throw new Error("GH_TOKEN yo'q");
+    if (!f.fid) throw new Error("file_id yo'q");
 
-  const info = await tg("getFile", { file_id: f.fid });
-  if (!info || !info.file_path) throw new Error("getFile file_path qaytarmadi");
-  const fileUrl = `https://api.telegram.org/file/bot${TOKEN}/${info.file_path}`;
+    const info = await tg("getFile", { file_id: f.fid });
+    if (!info || !info.file_path) throw new Error("getFile file_path qaytarmadi");
+    const fileUrl = `https://api.telegram.org/file/bot${TOKEN}/${info.file_path}`;
 
-  const res = await fetch(
-    `https://api.github.com/repos/${GH_REPO_OWNER}/${GH_REPO_NAME}/actions/workflows/${GH_WORKFLOW_FILE}/dispatches`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${ghToken}`,
-        Accept: "application/vnd.github+json",
-        "Content-Type": "application/json",
-        "X-GitHub-Api-Version": "2022-11-28"
-      },
-      body: JSON.stringify({
-        ref: "main",
-        inputs: {
-          task_type: "upload",
-          chat_id: String(f.chat),
-          file_url: fileUrl,
-          file_name: f.name || "chapter.pdf",
-          manga_id: String((s.mg && s.mg._id) || ""),
-          chapter_num: String(s.num || 0),
-          vip_flag: s.vip ? "1" : "0"
-        }
-      })
+    const res = await fetch(
+      `https://api.github.com/repos/${GH_REPO_OWNER}/${GH_REPO_NAME}/actions/workflows/${GH_WORKFLOW_FILE}/dispatches`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ghToken}`,
+          Accept: "application/vnd.github+json",
+          "Content-Type": "application/json",
+          "X-GitHub-Api-Version": "2022-11-28"
+        },
+        body: JSON.stringify({
+          ref: "main",
+          inputs: {
+            task_type: "upload",
+            chat_id: String(f.chat),
+            file_url: fileUrl,
+            file_name: f.name || "chapter.pdf",
+            manga_id: String((s.mg && s.mg._id) || ""),
+            chapter_num: String(s.num || 0),
+            vip_flag: s.vip ? "1" : "0"
+          }
+        })
+      }
+    );
+
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(`GH ${res.status}: ${body.slice(0, 200)}`);
     }
-  );
-
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`GH ${res.status}: ${body.slice(0, 200)}`);
+    return true;
   }
-  return true;
-}
 
-  // ---- Alohida Tarjimon moduli ----
   const translator = require("./translator")({ tg, say, edit, db, ADMINS, dlToFile });
 
-  // ---- havoladan manga topish ----
   async function findManga(text) {
     let type, s;
     const m = text.match(/(manga|manhwa|manhua|novella)\/([^\/\s?#]+)/i);
@@ -200,7 +194,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     };
   };
 
-  // ---- rasmni tayyorlash ----
   async function cutAt(base, tw, y, e) {
     const hb = Math.min(240, e - y - 500);
     if (hb <= 0) return e;
@@ -286,7 +279,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return Math.max(0.2, Math.min(MAXW / w, 3, Math.sqrt(PDFPX / (w * h)), 30000 / h));
   }
 
-  // ---- PC Worker orqali qayta ishlash ----
   function dispatchToPC(s, f) {
     return new Promise((resolve, reject) => {
       const id = crypto.randomBytes(8).toString("hex");
@@ -308,7 +300,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     });
   }
 
-  // ---- Render ichida RAM tozalab qayta ishlash ----
   async function prepLocal(s, f) {
     s.dir = s.dir || fs.mkdtempSync(path.join(os.tmpdir(), "ax-"));
     const cut = s.mg.type != "Manga";
@@ -384,19 +375,16 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         note(f, `⚠️ Kompyuter bilan aloqa uzildi, Render serveri o'zi davom ettirmoqda...`, true);
       }
     }
-    if (process.env.GH_TOKEN && f.kind === "pdf") {
-      const sent = await dispatchUploadToGitHub(s, f).catch(() => false);
-      if (sent) {
-        f.ghDispatched = true;
-        f.out = [];
-        note(f, `🚀 «${esc(f.name)}»: GitHub Actions (7 GB RAM) ga kesish uchun yuborildi.`, true);
-        return;
-      }
+    if (f.kind === "pdf") {
+      await dispatchUploadToGitHub(s, f);
+      f.ghDispatched = true;
+      f.out = [];
+      note(f, `🚀 «${esc(f.name)}»: GitHub Actions (7 GB RAM) ga yuborildi.`, true);
+      return;
     }
     return prepLocal(s, f);
   }
 
-  // ---- To'g'ridan-to'g'ri kompyuterga fayl yuklash (/yuklash) ----
   async function onRawDownload(id, s, m) {
     if (!pcOnline()) {
       return say(id, "⚪️ <b>Kompyuter (PC Worker) ulanmagan!</b>\nAvval kompyuterda <code>pc-worker.js</code> ni yoqing, keyin faylni tashlang.");
@@ -434,7 +422,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     });
   }
 
-  // ---- fayl qabul qilish (MANGA YUKLASH) ----
   async function onFile(id, s, m) {
     if (s.step === "pc_dl") return onRawDownload(id, s, m);
     if (s.step != "files") {
@@ -471,7 +458,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     s.files.push(f);
     s.pending++;
     clearTimeout(s.t);
-    const modeTag = pcOnline() ? "💻 PC Worker" : (process.env.GH_TOKEN && f.kind === "pdf" ? "🚀 GitHub Actions" : "☁️ Render");
+    const modeTag = pcOnline() ? "💻 PC Worker" : (f.kind === "pdf" ? "🚀 GitHub Actions" : "☁️ Render");
     say(id, `📥 «${esc(f.name)}» qabul qilindi${f.size ? ` (${(f.size / 1048576).toFixed(1)} MB)` : ""} [${modeTag}]. Navbatda: ${s.pending}`).then(r => { f.pm = r && r.message_id; });
     s.q = s.q.then(() => prep(s, f))
       .catch(e => {
@@ -503,7 +490,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     say(id, head + (errs.length ? `\n⚠️ Xato: ${errs.map(esc).join("; ")}` : "") + (ok.length ? "\nYana fayl yuborishingiz yoki saqlashingiz mumkin." : "\nFaylni qayta yuboring yoki Google Drive havolasini tashlang."), ok.length ? SAVEKB : [[{ text: "Bekor ✕", callback_data: "cancel" }]]);
   }
 
-  // ---- Faqat R2 ga yuklash va bazaga yozish ----
   async function up(buf) {
     if (!store) throw Error("R2 ulanmagan (store yo'q)");
     return store.put("p/" + Date.now().toString(36) + "-" + crypto.randomBytes(6).toString("hex") + ".webp", buf, "image/webp");
@@ -616,7 +602,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
   }
 
-  // ---- xabarlar ----
   function setNum(id, s, t) {
     if (!s.mg) return say(id, "Avval havola kiriting.");
     const n = parseFloat(String(t).replace(",", "."));
@@ -637,7 +622,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b> (${tag})\n${modeInfo}\nPDF yoki rasmlarni yuboring (limit: ${limGb} GB) yoki Google Drive havolasini tashlang.`);
   }
 
-  // ================= OBUNA VA TANGA SOTIB OLISH =================
   const TU = db && db.collection("tgusers");
   const PQ = db && db.collection("payreq");
   const SITEBASE = SITE || "https://zerion.uz";
@@ -851,7 +835,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
   }
 
-  // ================= REELS =================
   const RLS = new Map();
   const RLC = db && db.collection("reels");
   const rx = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -947,7 +930,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return true;
   }
 
-  // ---- OQIMLARNI AJRATISH (Manga yuklash vs Tarjima) ----
   function isTranslateCallback(data) {
     return /^tr_/i.test(data || "");
   }
@@ -1047,7 +1029,6 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return say(id, s.step == "pc_dl" ? "Kompyuterga yuklash uchun fayl yoki Drive havolasini tashlang (chiqish: /cancel)." : s.step == "link" ? "Havola kiriting (yoki /yuklash)." : s.step == "num" ? "Bob raqamini kiriting." : "PDF yoki rasm yuboring.");
   }
 
-  // ---- PC Worker API endpointlari ----
   const wAuth = (q, r, n) => {
     if (q.headers["x-worker-key"] !== SECRET) return r.sendStatus(403);
     n();
