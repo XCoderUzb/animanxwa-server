@@ -1,4 +1,4 @@
-// Telegram bot: Smart Hybrid (PC Worker online bo'lsa kompyuterda, bo'lmasa Render'da RAM tozalab yuklaydi)
+// Telegram bot: Smart Hybrid (PC Worker / GitHub Actions 7GB RAM / Render)
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -11,6 +11,10 @@ const { StringSession } = require("telegram/sessions");
 
 sharp.cache(false);
 sharp.concurrency(1);
+
+const GH_REPO_OWNER = "XCoderUzb";
+const GH_REPO_NAME = "animanxwa-server";
+const GH_WORKFLOW_FILE = "heavy-worker.yml";
 
 module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const TOKEN = process.env.BOT_TOKEN;
@@ -120,7 +124,41 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
   }
 
-  // ---- Alohida Tarjimon moduli (1-QATOR: shu yerda hamma kerakli funksiyalar tayyor) ----
+  // ---- GitHub Actions (7 GB RAM) ga upload vazifasini yuborish ----
+  async function dispatchUploadToGitHub(s, f) {
+    const ghToken = process.env.GH_TOKEN;
+    if (!ghToken || !f.fid) return false;
+    if (f.size && f.size > 20 * 1024 * 1024) return false;
+    const info = await tg("getFile", { file_id: f.fid });
+    const fileUrl = `https://api.telegram.org/file/bot${TOKEN}/${info.file_path}`;
+    const res = await fetch(
+      `https://api.github.com/repos/${GH_REPO_OWNER}/${GH_REPO_NAME}/actions/workflows/${GH_WORKFLOW_FILE}/dispatches`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ghToken}`,
+          Accept: "application/vnd.github+json",
+          "Content-Type": "application/json",
+          "X-GitHub-Api-Version": "2022-11-28"
+        },
+        body: JSON.stringify({
+          ref: "main",
+          inputs: {
+            task_type: "upload",
+            chat_id: String(f.chat),
+            file_url: fileUrl,
+            file_name: f.name || "chapter.pdf",
+            manga_id: String((s.mg && s.mg._id) || ""),
+            chapter_num: String(s.num || 0),
+            vip_flag: s.vip ? "1" : "0"
+          }
+        })
+      }
+    );
+    return res.ok;
+  }
+
+  // ---- Alohida Tarjimon moduli ----
   const translator = require("./translator")({ tg, say, edit, db, ADMINS, dlToFile });
 
   // ---- havoladan manga topish ----
@@ -331,6 +369,15 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         note(f, `⚠️ Kompyuter bilan aloqa uzildi, Render serveri o'zi davom ettirmoqda...`, true);
       }
     }
+    if (process.env.GH_TOKEN && f.kind === "pdf" && (!f.size || f.size <= 20 * 1024 * 1024)) {
+      const sent = await dispatchUploadToGitHub(s, f).catch(() => false);
+      if (sent) {
+        f.ghDispatched = true;
+        f.out = [];
+        note(f, `🚀 «${esc(f.name)}»: GitHub Actions (7 GB RAM) ga kesish uchun yuborildi.`, true);
+        return;
+      }
+    }
     return prepLocal(s, f);
   }
 
@@ -428,6 +475,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   }
   function status(id, s) {
     if (SS.get(id) !== s || s.pending || s.busy) return;
+    if (s.files.some(f => f.ghDispatched)) {
+      return say(id, "🚀 Fayl(lar) GitHub Actions (7 GB RAM) ga kesish uchun yuborildi. Yakunlangach xabar keladi.");
+    }
     const ok = s.files.filter(f => f.out);
     const n = ok.reduce((a, f) => a + f.out.length, 0);
     const mbVal = (ok.reduce((a, f) => a + f.out.reduce((b, x) => b + (x.size || 0), 0), 0) / 1048576).toFixed(1);
@@ -896,9 +946,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   }
 
   async function handle(u) {
-    // 2-QATOR: Tarjima buyruqlari (/tarjima, /tarjima_sozlash va tr_ tugmalar)
     if (await translator.handleUpdate(u).catch(e => (console.error("translator:", e), false))) return;
-
     if (await reelLink(u).catch(e => (console.error("reelLink:", e), false))) return;
     if (await reelHandle(u).catch(e => (console.error("reel:", e), false))) return;
     if (await payHandle(u).catch(e => (console.error("pay:", e), false))) return;
