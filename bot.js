@@ -1,4 +1,5 @@
 // Telegram bot: Smart Hybrid (PC Worker / GitHub Actions 7GB RAM / Render)
+// Manga yuklash va Tarjima oqimlari qat'iy ajratilgan
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -90,7 +91,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   process.on("unhandledRejection", e => { console.error("unhandledRejection:", e); tell("⚠️ Server xatosi: " + esc(e && e.message || e)); });
   process.on("uncaughtException", e => { console.error("uncaughtException:", e); tell("⚠️ Server xatosi: " + esc(e && e.message || e)); });
 
-  // ---- MTProto (yuklab bo'lgach ulanishni yopib RAM bo'shatadi) ----
+  // ---- MTProto ----
   async function dlToFile(f, dest) {
     if (!f.size || f.size <= 20 * 1024 * 1024) {
       const info = await tg("getFile", { file_id: f.fid });
@@ -293,7 +294,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     });
   }
 
-  // ---- Render ichida RAM tozalab qayta ishlash (2-yo'l) ----
+  // ---- Render ichida RAM tozalab qayta ishlash ----
   async function prepLocal(s, f) {
     s.dir = s.dir || fs.mkdtempSync(path.join(os.tmpdir(), "ax-"));
     const cut = s.mg.type != "Manga";
@@ -369,7 +370,8 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         note(f, `⚠️ Kompyuter bilan aloqa uzildi, Render serveri o'zi davom ettirmoqda...`, true);
       }
     }
-    if (process.env.GH_TOKEN && f.kind === "pdf" && (!f.size || f.size <= 20 * 1024 * 1024)) {
+    // Manga yuklashda GitHub Actions faqat f.forceGhUpload bo'lsa ishlatiladi (odatiy yuklash Render'da kesiladi)
+    if (f.forceGhUpload && process.env.GH_TOKEN && f.kind === "pdf" && (!f.size || f.size <= 20 * 1024 * 1024)) {
       const sent = await dispatchUploadToGitHub(s, f).catch(() => false);
       if (sent) {
         f.ghDispatched = true;
@@ -419,7 +421,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     });
   }
 
-  // ---- fayl qabul qilish ----
+  // ---- fayl qabul qilish (MANGA YUKLASH) ----
   async function onFile(id, s, m) {
     if (s.step === "pc_dl") return onRawDownload(id, s, m);
     if (s.step != "files") {
@@ -945,13 +947,46 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return true;
   }
 
+  // ---- OQIMLARNI AJRATISH (Manga yuklash vs Tarjima) ----
+  function isTranslateCallback(data) {
+    return /^tr_/i.test(data || "");
+  }
+  function isTranslateCommand(text) {
+    return /^\/(tarjima|tarjima_sozlash)\b/i.test((text || "").trim());
+  }
+
   async function handle(u) {
-    if (await translator.handleUpdate(u).catch(e => (console.error("translator:", e), false))) return;
     if (await reelLink(u).catch(e => (console.error("reelLink:", e), false))) return;
     if (await reelHandle(u).catch(e => (console.error("reel:", e), false))) return;
     if (await payHandle(u).catch(e => (console.error("pay:", e), false))) return;
-    if (u.callback_query) {
-      const q = u.callback_query;
+
+    const q = u.callback_query;
+    const m = u.message;
+    const chatId = (q && q.message && q.message.chat.id) || (m && m.chat.id);
+    const fromId = (q && q.from && q.from.id) || (m && m.from && m.from.id);
+    const isAdmin = fromId && ADMINS.has(String(fromId));
+
+    // 1. Faqat aniq TARJIMA callback yoki buyrug'i translator'ga ketadi
+    if (isAdmin && q && isTranslateCallback(q.data)) {
+      reset(chatId);
+      if (await translator.handleUpdate(u).catch(e => (console.error("translator:", e), false))) return;
+    }
+    if (isAdmin && m && m.chat.type === "private") {
+      const text = (m.text || "").trim();
+      if (isTranslateCommand(text)) {
+        reset(chatId);
+        if (await translator.handleUpdate(u).catch(e => (console.error("translator:", e), false))) return;
+      }
+      // /start, /cancel, /yuklash, /holat yoki manga havolasi kelsa — tarjima sessiyasini yopamiz
+      if (/^\/(start|cancel|yuklash|holat)\b/i.test(text) || /(manga|manhwa|manhua|novella)\/|[?&]s=/i.test(text)) {
+        if (translator.cancel) translator.cancel(chatId);
+      } else if (translator.isActive && translator.isActive(chatId)) {
+        if (await translator.handleUpdate(u).catch(e => (console.error("translator:", e), false))) return;
+      }
+    }
+
+    // 2. MANGA YUKLASH oqimi
+    if (q) {
       tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {});
       const id = q.message && q.message.chat.id;
       if (!id || !ADMINS.has(String(q.from.id))) return;
@@ -970,13 +1005,12 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       if (d.startsWith("vip:")) { if (s.step != "vip") return; s.vip = d.slice(4) == "1"; s.step = "files"; return askFiles(id, s); }
       return;
     }
-    const m = u.message;
     if (!m || m.chat.type !== "private" || !m.from || !ADMINS.has(String(m.from.id))) return;
     const id = m.chat.id;
     const text = (m.text || "").trim();
     const s = sess(id);
     if (s.busy) return say(id, "Jarayon ketmoqda, tugashini kuting...");
-    if (/^\/start/i.test(text)) { reset(id); return say(id, "Salom admin - havola kiriting (yoki kompyuterga fayl yuklash uchun /yuklash bosing)"); }
+    if (/^\/start/i.test(text)) { reset(id); return say(id, "Salom admin - manga yuklash uchun havola kiriting (yoki /yuklash, tarjima uchun /tarjima)."); }
     if (/^\/cancel/i.test(text)) { reset(id); return say(id, "Bekor qilindi. Havola kiriting."); }
     if (/^\/yuklash/i.test(text)) {
       wipe(s);
@@ -1016,7 +1050,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return say(id, s.step == "pc_dl" ? "Kompyuterga yuklash uchun fayl yoki Drive havolasini tashlang (chiqish: /cancel)." : s.step == "link" ? "Havola kiriting (yoki /yuklash)." : s.step == "num" ? "Bob raqamini kiriting." : "PDF yoki rasm yuboring.");
   }
 
-  // ---- PC Worker API endpointlari (xavfsiz SECRET token bilan) ----
+  // ---- PC Worker API endpointlari ----
   const wAuth = (q, r, n) => {
     if (q.headers["x-worker-key"] !== SECRET) return r.sendStatus(403);
     n();
@@ -1038,10 +1072,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
     r.json({ job: null });
   });
-  app.post("/tg/worker/ping", wAuth, (q, r) => {
-    pcSeen = Date.now();
-    r.json({ ok: 1 });
-  });
+  app.post("/tg/worker/ping", wAuth, (q, r) => { pcSeen = Date.now(); r.json({ ok: 1 }); });
   app.post("/tg/worker/progress", wAuth, (q, r) => {
     pcSeen = Date.now();
     const { id, text } = q.body || {};
