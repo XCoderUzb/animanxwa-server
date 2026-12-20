@@ -8,6 +8,13 @@ const REPO_OWNER = "XCoderUzb";
 const REPO_NAME = "animanxwa-server";
 const WORKFLOW_FILE = "heavy-worker.yml";
 
+const GEMINI_MODELS = [
+  "gemini-2.5-flash",
+  "gemini-2.5-pro",
+  "gemini-2.5-flash-lite",
+  "gemini-3.8-flash"
+];
+
 module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }) {
   const apiCol = db.collection("tarjima_apilar");
   const settingsCol = db.collection("tarjima_sozlamalari");
@@ -47,7 +54,9 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
     const s = await getActiveSettings();
     const apis = await getApis();
     const activeApi = apis.find(a => String(a._id) === String(s.activeApiId));
-    const activeName = activeApi ? `${activeApi.name} (${activeApi.provider})` : "Tanlanmagan";
+    const activeName = activeApi
+      ? `${activeApi.name} (${activeApi.provider}${activeApi.model ? ":" + activeApi.model : ""})`
+      : "Tanlanmagan";
 
     const text =
       `⚙️ <b>Tarjima sozlamalari</b> (GitHub Actions 7GB RAM)\n\n` +
@@ -61,7 +70,10 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
           { text: "🔑 Api sozlamalari", callback_data: "tr_apis" },
           { text: "🖼 Rasm sozlamalari", callback_data: "tr_img" }
         ],
-        [{ text: `🤖 Hozirgi tarjimon: ${activeName.slice(0, 22)}`, callback_data: "tr_pick_api" }]
+        [
+          { text: "🤖 Model tanlash", callback_data: "tr_models" },
+          { text: `📌 ${activeName.slice(0, 18)}`, callback_data: "tr_pick_api" }
+        ]
       ]
     };
 
@@ -75,6 +87,42 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
       }).catch(() => {});
     }
     return tg("sendMessage", { chat_id: chatId, text, parse_mode: "HTML", reply_markup: kb });
+  }
+
+  async function sendModelMenu(chatId, messageId) {
+    const s = await getActiveSettings();
+    const apis = await getApis();
+    const activeApi = apis.find(a => String(a._id) === String(s.activeApiId));
+
+    if (!activeApi) {
+      return tg("editMessageText", {
+        chat_id: chatId,
+        message_id: messageId,
+        text: "⚠️ Avval API tanlang yoki qo'shing.",
+        parse_mode: "HTML",
+        reply_markup: { inline_keyboard: [[{ text: "⬅️ Orqaga", callback_data: "tr_back_settings" }]] }
+      }).catch(() => {});
+    }
+
+    const rows = GEMINI_MODELS.map(m => {
+      const isCur = activeApi.model === m;
+      return [{ text: `${isCur ? "✅" : "⚪️"} ${m}`, callback_data: `tr_set_model:${activeApi._id}:${m}` }];
+    });
+    rows.push([{ text: "✍️ Model nomini qo'lda yozish", callback_data: `tr_custom_model:${activeApi._id}` }]);
+    rows.push([{ text: "⬅️ Orqaga", callback_data: "tr_back_settings" }]);
+
+    const text =
+      `🤖 <b>Model tanlash</b>\n\n` +
+      `API: <b>${esc(activeApi.name)}</b> (<code>${esc(activeApi.provider)}</code>)\n` +
+      `Hozirgi model: <code>${esc(activeApi.model || "standart")}</code>`;
+
+    return tg("editMessageText", {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: rows }
+    }).catch(() => {});
   }
 
   async function sendApiListMenu(chatId, messageId) {
@@ -172,7 +220,10 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
           task_type: "translate",
           chat_id: String(chatId),
           file_url: fileUrl,
-          file_name: originalFileName
+          file_name: originalFileName,
+          manga_id: "",
+          chapter_num: "0",
+          vip_flag: "0"
         }
       })
     });
@@ -186,7 +237,7 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
       chatId,
       `📤 <b>GitHub Actions (7 GB RAM)</b> ga yuborildi!\n` +
         `Fayl: <b>${esc(originalFileName)}</b>\n` +
-        `API: <code>${esc(activeApi.name)}</code>\n` +
+        `API: <code>${esc(activeApi.name)}</code> (${esc(activeApi.model || "standart")})\n` +
         `Render RAM sarflanmaydi — tayyor bo'lgach <code>Tayor</code> sarlavhasi bilan yuboriladi.`
     );
   }
@@ -205,6 +256,8 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
 
       if (data === "tr_apis" || data === "tr_pick_api") {
         await sendApiListMenu(chatId, msgId);
+      } else if (data === "tr_models") {
+        await sendModelMenu(chatId, msgId);
       } else if (data === "tr_img") {
         await sendImgSettingsMenu(chatId, msgId);
       } else if (data === "tr_back_settings") {
@@ -224,6 +277,16 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
             `Format:\n<code>Nomi | Provayder | Endpoint_URL | API_KALIT | Model(ixtiyoriy)</code>\n\n` +
             `Provayderlar: <code>gemini</code>, <code>openrouter</code>, <code>groq</code>, <code>torii</code>\nBekor qilish: /stop`
         );
+      } else if (data.startsWith("tr_set_model:")) {
+        const [, apiId, modelName] = data.split(":");
+        if (ObjectId.isValid(apiId) && modelName) {
+          await apiCol.updateOne({ _id: new ObjectId(apiId) }, { $set: { model: modelName } });
+        }
+        await sendModelMenu(chatId, msgId);
+      } else if (data.startsWith("tr_custom_model:")) {
+        const apiId = data.split(":")[1];
+        trSess.set(String(chatId), { step: "await_custom_model", apiId });
+        await say(chatId, "✍️ Model nomini yozing (masalan: <code>gemini-2.5-flash</code>). Bekor qilish: /stop");
       } else if (data.startsWith("tr_set_api:")) {
         const id = data.split(":")[1];
         await updateSettings({ activeApiId: id });
@@ -262,6 +325,20 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
       return true;
     }
 
+    if (sess?.step === "await_custom_model") {
+      const cleanModel = text.replace(/^models\//i, "").trim();
+      if (!cleanModel) {
+        await say(chatId, "⚠️ Model nomi bo'sh bo'lmasin.");
+        return true;
+      }
+      if (ObjectId.isValid(sess.apiId)) {
+        await apiCol.updateOne({ _id: new ObjectId(sess.apiId) }, { $set: { model: cleanModel } });
+      }
+      trSess.delete(String(chatId));
+      await say(chatId, `✅ Model yangilandi: <code>${esc(cleanModel)}</code>`);
+      return true;
+    }
+
     if (sess?.step === "await_new_api") {
       if (!text.includes("|")) {
         await say(chatId, "⚠️ Format noto'g'ri! <code>Nomi | Provayder | Endpoint_URL | API_KALIT | Model</code> ko'rinishida yuboring (yoki /stop).");
@@ -272,12 +349,13 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
         await say(chatId, "⚠️ Format noto'g'ri! Nomi va kalit shart.");
         return true;
       }
+      const prov = (provider || "custom").toLowerCase();
       const inserted = await apiCol.insertOne({
         name,
-        provider: (provider || "custom").toLowerCase(),
+        provider: prov,
         endpoint: endpoint || "",
         key,
-        model: model || "",
+        model: (model || (prov === "gemini" ? "gemini-2.5-flash" : "")).replace(/^models\//i, ""),
         createdAt: new Date()
       });
       await updateSettings({ activeApiId: String(inserted.insertedId) });
