@@ -1,0 +1,47 @@
+name: Heavy Worker (7GB RAM)
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_type:
+        description: "Vazifa turi: translate yoki upload"
+        required: true
+        type: string
+      chat_id:
+        description: "Telegram Chat ID"
+        required: true
+        type: string
+      file_url:
+        description: "PDF yoki faylning vaqtinchalik havolasi (R2/Telegram/Drive)"
+        required: true
+        type: string
+      file_name:
+        description: "Fayl nomi"
+        required: true
+        type: string
+
+jobs:
+  run-worker:
+    runs-on: ubuntu-latest # 7 GB RAM, bepul
+    timeout-minutes: 30
+    steps:
+      - name: Kodi yuklab olish
+        uses: actions/checkout@v4
+
+      - name: Node.js 20 o'rnatish
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Paketlarni o'rnatish
+        run: npm install --no-audit --no-fund
+
+      - name: Vazifani bajarish (7 GB RAM)
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          TASK_TYPE: ${{ inputs.task_type }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          FILE_URL: ${{ inputs.file_url }}
+          FILE_NAME: ${{ inputs.file_name }}
+        run: node worker-action.js
