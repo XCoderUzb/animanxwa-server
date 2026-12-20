@@ -27,6 +27,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const CUT = 1500;
   const LIMIT = (HAS_MT ? 500 : 20) * 1024 * 1024;
   const SS = new Map();
+  const translator = require("./translator")({ tg, say, edit, db, ADMINS, dlToFile });
 
   // ---- PC Worker holati va navbati ----
   let pcSeen = 0;
