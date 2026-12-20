@@ -9,10 +9,10 @@ const REPO_NAME = "animanxwa-server";
 const WORKFLOW_FILE = "heavy-worker.yml";
 
 const GEMINI_MODELS = [
-  "gemini-2.5-flash",
-  "gemini-2.5-pro",
-  "gemini-2.5-flash-lite",
-  "gemini-3.8-flash"
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-4-hydrogen",
+  "gemini-4-neon"
 ];
 
 module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }) {
@@ -286,7 +286,7 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
       } else if (data.startsWith("tr_custom_model:")) {
         const apiId = data.split(":")[1];
         trSess.set(String(chatId), { step: "await_custom_model", apiId });
-        await say(chatId, "✍️ Model nomini yozing (masalan: <code>gemini-2.5-flash</code>). Bekor qilish: /stop");
+        await say(chatId, "✍️ Model nomini yozing (masalan: <code>gemini-3.8-flash</code>). Bekor qilish: /stop");
       } else if (data.startsWith("tr_set_api:")) {
         const id = data.split(":")[1];
         await updateSettings({ activeApiId: id });
@@ -355,7 +355,7 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
         provider: prov,
         endpoint: endpoint || "",
         key,
-        model: (model || (prov === "gemini" ? "gemini-2.5-flash" : "")).replace(/^models\//i, ""),
+        model: (model || (prov === "gemini" ? "gemini-3.8-flash" : "")).replace(/^models\//i, ""),
         createdAt: new Date()
       });
       await updateSettings({ activeApiId: String(inserted.insertedId) });
