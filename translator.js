@@ -1,16 +1,12 @@
-// translator.js — Multi-Provider (Gemini, OpenRouter, Groq, Torii) Manga/Manhwa Tarjima Moduli
+// translator.js — Render yengil trigger + MongoDB sozlamalari (GitHub Actions 7GB RAM)
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const sharp = require("sharp");
 const { ObjectId } = require("mongodb");
 
-let PDFDocument = null;
-try {
-  ({ PDFDocument } = require("pdf-lib"));
-} catch {
-  PDFDocument = null;
-}
+const REPO_OWNER = "XCoderUzb";
+const REPO_NAME = "animanxwa-server";
+const WORKFLOW_FILE = "heavy-worker.yml";
 
 module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }) {
   const apiCol = db.collection("tarjima_apilar");
@@ -37,22 +33,6 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
     await settingsCol.updateOne({ _id: "main" }, { $set: patch }, { upsert: true });
   }
 
-  function extractJsonArray(raw) {
-    const cleaned = String(raw || "")
-      .replace(/```json/gi, "")
-      .replace(/```/g, "")
-      .trim();
-    const s = cleaned.indexOf("[");
-    const e = cleaned.lastIndexOf("]");
-    if (s === -1 || e === -1) return [];
-    try {
-      const parsed = JSON.parse(cleaned.slice(s, e + 1));
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-
   async function sendSettingsMenu(chatId, messageId = null) {
     const s = await getActiveSettings();
     const apis = await getApis();
@@ -60,7 +40,7 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
     const activeName = activeApi ? `${activeApi.name} (${activeApi.provider})` : "Tanlanmagan";
 
     const text =
-      `⚙️ <b>Tarjima sozlamalari</b>\n\n` +
+      `⚙️ <b>Tarjima sozlamalari</b> (GitHub Actions 7GB RAM)\n\n` +
       `🔹 <b>Hozirgi tarjimon:</b> ${activeName}\n` +
       `🔹 <b>Rasm (watermark):</b> ${s.watermarkEnabled ? "Yoqilgan ✅" : "O'chirilgan ❌"}\n` +
       `🔹 <b>Saqlangan API'lar:</b> ${apis.length} ta`;
@@ -143,269 +123,62 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
     });
   }
 
-  // ---- Sahifani provayder orqali tarjima qilish (tokenni tejash uchun JPEG) ----
-  async function translatePageWithProvider(api, jpegBuf) {
-    const provider = String(api.provider || "custom").toLowerCase();
-    const base64 = jpegBuf.toString("base64");
-
-    const prompt =
-      `You are a manga/manhwa translator. Extract dialogue bubbles and translate naturally into Uzbek (Latin). ` +
-      `Return ONLY a JSON array: [{"uzbek":"...","box_2d":[ymin,xmin,ymax,xmax]}]`;
-
-    if (provider === "gemini") {
-      const model = api.model || "gemini-3.5-flash-lite";
-      const baseEndpoint = (api.endpoint || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
-      const url = baseEndpoint.includes(":generateContent")
-        ? `${baseEndpoint}?key=${encodeURIComponent(api.key)}`
-        : `${baseEndpoint}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(api.key)}`;
-
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { text: prompt },
-                { inline_data: { mime_type: "image/jpeg", data: base64 } }
-              ]
-            }
-          ],
-          generationConfig: { temperature: 0.15, responseMimeType: "application/json" }
-        })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error?.message || `Gemini HTTP ${res.status}`);
-      const txt = data.candidates?.[0]?.content?.parts?.[0]?.text || "[]";
-      return extractJsonArray(txt);
+  // ---- GitHub Actions (workflow_dispatch) ni ishga tushirish ----
+  async function triggerGitHubTranslate(chatId, fileMeta, originalFileName) {
+    const ghToken = process.env.GH_TOKEN;
+    if (!ghToken) {
+      return say(chatId, "❌ Render Environment'da <b>GH_TOKEN</b> topilmadi!");
     }
 
-    if (provider === "openrouter" || provider === "groq") {
-      const defaultUrl =
-        provider === "openrouter"
-          ? "https://openrouter.ai/api/v1/chat/completions"
-          : "https://api.groq.com/openai/v1/chat/completions";
-      const url = api.endpoint && api.endpoint.startsWith("http") ? api.endpoint : defaultUrl;
-      const model =
-        api.model ||
-        (provider === "openrouter"
-          ? "qwen/qwen2.5-vl-72b-instruct:free"
-          : "meta-llama/llama-4-scout-17b-16e-instruct");
-
-      const headers = {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${api.key}`
-      };
-      if (provider === "openrouter") {
-        headers["HTTP-Referer"] = process.env.SITE_URL || "https://github.com";
-        headers["X-Title"] = "AniManxwa Translator";
-      }
-
-      const res = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model,
-          temperature: 0.15,
-          messages: [
-            {
-              role: "user",
-              content: [
-                { type: "text", text: prompt },
-                { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } }
-              ]
-            }
-          ]
-        })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error?.message || `${provider} HTTP ${res.status}`);
-      const txt = data.choices?.[0]?.message?.content || "[]";
-      return extractJsonArray(txt);
-    }
-
-    if (provider === "torii" || provider === "custom") {
-      if (!api.endpoint) throw new Error("Torii/Custom API uchun Endpoint_URL kiritilmagan");
-      const form = new FormData();
-      form.append("image", new Blob([jpegBuf], { type: "image/jpeg" }), "page.jpg");
-      form.append("target_lang", "uz");
-
-      const res = await fetch(api.endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${api.key}`,
-          "X-API-Key": api.key
-        },
-        body: form
-      });
-      const ct = res.headers.get("content-type") || "";
-      if (!res.ok) {
-        const errTxt = await res.text().catch(() => "");
-        throw new Error(`Torii HTTP ${res.status}: ${errTxt.slice(0, 120)}`);
-      }
-      if (ct.includes("image/")) {
-        return { translatedImageBuf: Buffer.from(await res.arrayBuffer()) };
-      }
-      const json = await res.json().catch(() => ({}));
-      if (json.image_base64) {
-        return { translatedImageBuf: Buffer.from(json.image_base64, "base64") };
-      }
-      return extractJsonArray(JSON.stringify(json.blocks || json.results || []));
-    }
-
-    throw new Error(`Noma'lum provayder: ${provider}`);
-  }
-
-  // ---- Tarjima bloklarini rasmga chizish + Watermark ----
-  async function renderTranslatedPage(jpegBuf, blocksOrResult, watermarkCfg) {
-    let baseBuf = jpegBuf;
-
-    if (blocksOrResult && blocksOrResult.translatedImageBuf) {
-      baseBuf = blocksOrResult.translatedImageBuf;
-    } else if (Array.isArray(blocksOrResult) && blocksOrResult.length) {
-      const meta = await sharp(baseBuf).metadata();
-      const w = meta.width || 1000;
-      const h = meta.height || 1400;
-
-      const svgParts = blocksOrResult
-        .filter(b => Array.isArray(b.box_2d) && b.box_2d.length === 4 && b.uzbek)
-        .map(b => {
-          const [ymin, xmin, ymax, xmax] = b.box_2d;
-          const bx = Math.max(0, (xmin / 1000) * w);
-          const by = Math.max(0, (ymin / 1000) * h);
-          const bw = Math.max(20, ((xmax - xmin) / 1000) * w);
-          const bh = Math.max(20, ((ymax - ymin) / 1000) * h);
-          const safeText = String(b.uzbek)
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .slice(0, 140);
-          const fsPx = Math.max(12, Math.min(28, Math.round(bh / 3)));
-
-          return (
-            `<ellipse cx="${bx + bw / 2}" cy="${by + bh / 2}" rx="${bw / 2}" ry="${bh / 2}" fill="#ffffff"/>` +
-            `<text x="${bx + bw / 2}" y="${by + bh / 2}" dominant-baseline="middle" text-anchor="middle" ` +
-            `font-family="Arial, sans-serif" font-weight="bold" font-size="${fsPx}" fill="#000000">${safeText}</text>`
-          );
-        });
-
-      if (svgParts.length) {
-        const svg = Buffer.from(
-          `<svg width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg">${svgParts.join("")}</svg>`
-        );
-        baseBuf = await sharp(baseBuf)
-          .composite([{ input: svg, top: 0, left: 0 }])
-          .jpeg({ quality: 82 })
-          .toBuffer();
-      }
-    }
-
-    if (watermarkCfg?.watermarkEnabled && watermarkCfg.watermarkPath && fs.existsSync(watermarkCfg.watermarkPath)) {
-      const meta = await sharp(baseBuf).metadata();
-      const wmW = Math.max(70, Math.round((meta.width || 1000) * 0.2));
-      const wmBuf = await sharp(watermarkCfg.watermarkPath).resize({ width: wmW }).toBuffer();
-      baseBuf = await sharp(baseBuf)
-        .composite([{ input: wmBuf, gravity: "southeast" }])
-        .jpeg({ quality: 82 })
-        .toBuffer();
-    }
-
-    return baseBuf;
-  }
-
-  // ---- PDF tarjima qilish va qayta yig'ish ----
-  async function processPdfTranslation(chatId, fileMeta, originalFileName) {
     const s = await getActiveSettings();
     const apis = await getApis();
     const activeApi = apis.find(a => String(a._id) === String(s.activeApiId));
-
     if (!activeApi) {
       return say(chatId, "⚠️ Hozirgi tarjimon tanlanmagan! /tarjima_sozlash orqali API tanlang.");
     }
 
-    const baseName = originalFileName.replace(/\.pdf$/i, "").trim();
-    const outFileName = `Tr ${baseName}.pdf`;
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trpdf-"));
-    const inPdfPath = path.join(tmpDir, "input.pdf");
-    const outPdfPath = path.join(tmpDir, outFileName);
-
-    const statusMsg = await tg("sendMessage", {
-      chat_id: chatId,
-      text: `⏳ <b>${baseName}</b> yuklanmoqda...`,
-      parse_mode: "HTML"
-    });
-    const statusId = statusMsg?.result?.message_id;
-
-    try {
-      await dlToFile(fileMeta, inPdfPath);
-
-      let pdfToImgFn = null;
-      try {
-        ({ pdf: pdfToImgFn } = await import("pdf-to-img"));
-      } catch {
-        pdfToImgFn = null;
-      }
-
-      if (pdfToImgFn && PDFDocument) {
-        const outDoc = await PDFDocument.create();
-        const doc = await pdfToImgFn(inPdfPath, { scale: 1.2 });
-        let pageIdx = 0;
-
-        for await (const pngBuf of doc) {
-          pageIdx++;
-          if (statusId) {
-            await edit(chatId, statusId, `🔄 <b>${baseName}</b>: ${pageIdx}-sahifa (${activeApi.name})...`);
-          }
-
-          // Tokenni kam sarflash uchun kengligini 1000px gacha siqamiz
-          const jpegBuf = await sharp(pngBuf)
-            .resize({ width: 1000, withoutEnlargement: true })
-            .jpeg({ quality: 75 })
-            .toBuffer();
-
-          let result = [];
-          try {
-            result = await translatePageWithProvider(activeApi, jpegBuf);
-          } catch (pageErr) {
-            console.error(`page ${pageIdx} translate error:`, pageErr.message);
-          }
-
-          const finalPageBuf = await renderTranslatedPage(jpegBuf, result, s);
-          const jpgImg = await outDoc.embedJpg(finalPageBuf);
-          const page = outDoc.addPage([jpgImg.width, jpgImg.height]);
-          page.drawImage(jpgImg, { x: 0, y: 0, width: jpgImg.width, height: jpgImg.height });
-        }
-
-        const outBytes = await outDoc.save();
-        fs.writeFileSync(outPdfPath, Buffer.from(outBytes));
-      } else {
-        // Fallback: kutubxonalar yo'q bo'lsa asl PDF'ni saqlab qaytaradi
-        fs.copyFileSync(inPdfPath, outPdfPath);
-      }
-
-      const finalForm = new FormData();
-      finalForm.append("chat_id", String(chatId));
-      finalForm.append("caption", `Tayor\n${outFileName}`);
-      finalForm.append(
-        "document",
-        new Blob([fs.readFileSync(outPdfPath)], { type: "application/pdf" }),
-        outFileName
+    if (fileMeta.size && fileMeta.size > 20 * 1024 * 1024) {
+      return say(
+        chatId,
+        "⚠️ Telegram Bot API 20 MB dan katta fayllarga to'g'ridan-to'g'ri havola bermaydi. Kichikroq PDF yuboring."
       );
-
-      const sendRes = await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendDocument`, {
-        method: "POST",
-        body: finalForm
-      });
-      if (!sendRes.ok) throw new Error(`sendDocument HTTP ${sendRes.status}`);
-
-      if (statusId) {
-        await edit(chatId, statusId, `✅ Tayyor: <b>${outFileName}</b>`);
-      }
-    } catch (err) {
-      await say(chatId, `❌ Tarjima xatosi (${originalFileName}): ${err.message}`);
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+
+    const fileInfo = await tg("getFile", { file_id: fileMeta.fid });
+    const fileUrl = `https://api.telegram.org/file/bot${process.env.BOT_TOKEN}/${fileInfo.file_path}`;
+
+    const dispatchUrl = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/actions/workflows/${WORKFLOW_FILE}/dispatches`;
+    const res = await fetch(dispatchUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ghToken}`,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "X-GitHub-Api-Version": "2022-11-28"
+      },
+      body: JSON.stringify({
+        ref: "main",
+        inputs: {
+          task_type: "translate",
+          chat_id: String(chatId),
+          file_url: fileUrl,
+          file_name: originalFileName
+        }
+      })
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`GitHub Actions dispatch xatosi (${res.status}): ${errText.slice(0, 180)}`);
+    }
+
+    return say(
+      chatId,
+      `📤 <b>GitHub Actions (7 GB RAM)</b> ga yuborildi!\n` +
+        `Fayl: <b>${originalFileName}</b>\n` +
+        `API: <code>${activeApi.name}</code>\n` +
+        `Render RAM sarflanmaydi — tayyor bo'lgach <code>Tayor</code> sarlavhasi bilan yuboriladi.`
+    );
   }
 
   async function handleUpdate(u) {
@@ -464,7 +237,7 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
 
     if (text === "/tarjima") {
       trSess.set(String(chatId), { step: "await_pdf" });
-      await say(chatId, "📚 Tarjima qilinadigan <b>PDF</b> fayllarni yuboring. Tugagach /stop deb yozing.");
+      await say(chatId, "📚 Tarjima qilinadigan <b>PDF</b> fayllarni yuboring (7 GB RAM GitHub Actions). Tugagach /stop yozing.");
       return true;
     }
     if (text === "/tarjima_sozlash") {
@@ -503,7 +276,7 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
       await dlToFile({ chat: chatId, mid: msg.message_id, fid: fileId, size: 0, name: "wm" }, wmPath);
       await updateSettings({ watermarkPath: wmPath, watermarkEnabled: true });
       trSess.delete(String(chatId));
-      await say(chatId, "✅ Rasm saqlandi va PDF sahifalarga qo'yish yoqildi!");
+      await say(chatId, "✅ Rasm saqlandi va sozlamalar yangilandi!");
       return true;
     }
 
@@ -519,7 +292,11 @@ module.exports = function initTranslator({ tg, say, edit, db, ADMINS, dlToFile }
         size: msg.document.file_size || 0,
         name: msg.document.file_name || "chapter.pdf"
       };
-      await processPdfTranslation(chatId, fileMeta, fileMeta.name);
+      try {
+        await triggerGitHubTranslate(chatId, fileMeta, fileMeta.name);
+      } catch (err) {
+        await say(chatId, `❌ Xato: ${err.message}`);
+      }
       return true;
     }
 
