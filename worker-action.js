@@ -25,7 +25,6 @@ if (!BOT_TOKEN || !MONGO_URI || !CHAT_ID || !FILE_URL) {
 
 const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 
-// Sizning professional tarjima va cleaning prompt'ingiz (barcha AI'lar uchun yagona)
 const TRANSLATOR_SYSTEM_PROMPT = `You are a professional Manhwa, Manhua & Manga translator and cleaner. Translate all visible text into natural, fluent Uzbek (Latin).
 
 1. PROFESSIONAL TRANSLATION
@@ -136,7 +135,13 @@ async function translatePageWithProvider(api, jpegBuf) {
   const base64 = jpegBuf.toString("base64");
 
   if (provider === "gemini") {
-    const models = [api.model, "gemini-2.5-flash", "gemini-2.0-flash"].filter(Boolean);
+    const rawModel = String(api.model || "").replace(/^models\//i, "").trim();
+    const models = [
+      rawModel && rawModel !== "gemini-2.0-flash" ? rawModel : "",
+      "gemini-2.5-flash",
+      "gemini-2.5-pro",
+      "gemini-2.5-flash-lite"
+    ].filter(Boolean);
     const baseEndpoint = (api.endpoint || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
     let lastErr = null;
 
@@ -149,12 +154,13 @@ async function translatePageWithProvider(api, jpegBuf) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          system_instruction: { parts: [{ text: TRANSLATOR_SYSTEM_PROMPT }] },
+          systemInstruction: { parts: [{ text: TRANSLATOR_SYSTEM_PROMPT }] },
           contents: [
             {
+              role: "user",
               parts: [
                 { text: "Translate all visible text on this page and return ONLY the JSON array." },
-                { inline_data: { mime_type: "image/jpeg", data: base64 } }
+                { inlineData: { mimeType: "image/jpeg", data: base64 } }
               ]
             }
           ],
@@ -163,9 +169,10 @@ async function translatePageWithProvider(api, jpegBuf) {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        return extractJsonArray(data.candidates?.[0]?.content?.parts?.[0]?.text || "[]");
+        const text = data.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("") || "[]";
+        return extractJsonArray(text);
       }
-      lastErr = new Error(data.error?.message || `Gemini HTTP ${res.status}`);
+      lastErr = new Error(`${model}: ${data.error?.message || `Gemini HTTP ${res.status}`}`);
     }
     throw lastErr || new Error("Gemini xatosi");
   }
@@ -178,7 +185,7 @@ async function translatePageWithProvider(api, jpegBuf) {
     const url = api.endpoint && api.endpoint.startsWith("http") ? api.endpoint : defaultUrl;
     const models =
       provider === "openrouter"
-        ? [api.model, "qwen/qwen2.5-vl-72b-instruct:free", "google/gemini-2.0-flash-exp:free"].filter(Boolean)
+        ? [api.model, "qwen/qwen2.5-vl-72b-instruct:free", "google/gemini-2.5-flash"].filter(Boolean)
         : [api.model, "meta-llama/llama-4-scout-17b-16e-instruct"].filter(Boolean);
 
     const headers = {
@@ -288,7 +295,7 @@ async function runTranslate(client) {
   const outPdfPath = path.join(tmpDir, outFileName);
 
   try {
-    await tgSay(`🚀 <b>GitHub Actions (7 GB RAM)</b> tarjima boshladi!\nFayl: <b>${baseName}</b>\nAPI: <code>${activeApi.name} (${activeApi.provider})</code>`);
+    await tgSay(`🚀 <b>GitHub Actions (7 GB RAM)</b> tarjima boshladi!\nFayl: <b>${baseName}</b>\nAPI: <code>${activeApi.name} (${activeApi.provider}:${activeApi.model || "auto"})</code>`);
 
     const dlRes = await fetch(FILE_URL);
     if (!dlRes.ok) throw new Error(`Faylni yuklab bo'lmadi: HTTP ${dlRes.status}`);
