@@ -133,37 +133,45 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
 
   // ---- GitHub Actions (7 GB RAM) ga upload vazifasini yuborish ----
   async function dispatchUploadToGitHub(s, f) {
-    const ghToken = process.env.GH_TOKEN;
-    if (!ghToken || !f.fid) return false;
-    const info = await tg("getFile", { file_id: f.fid }).catch(() => null);
-    if (!info || !info.file_path) return false;
-    const fileUrl = `https://api.telegram.org/file/bot${TOKEN}/${info.file_path}`;
-    const res = await fetch(
-      `https://api.github.com/repos/${GH_REPO_OWNER}/${GH_REPO_NAME}/actions/workflows/${GH_WORKFLOW_FILE}/dispatches`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${ghToken}`,
-          Accept: "application/vnd.github+json",
-          "Content-Type": "application/json",
-          "X-GitHub-Api-Version": "2022-11-28"
-        },
-        body: JSON.stringify({
-          ref: "main",
-          inputs: {
-            task_type: "upload",
-            chat_id: String(f.chat),
-            file_url: fileUrl,
-            file_name: f.name || "chapter.pdf",
-            manga_id: String((s.mg && s.mg._id) || ""),
-            chapter_num: String(s.num || 0),
-            vip_flag: s.vip ? "1" : "0"
-          }
-        })
-      }
-    );
-    return res.ok;
+  const ghToken = process.env.GH_TOKEN;
+  if (!ghToken) throw new Error("GH_TOKEN yo'q");
+  if (!f.fid) throw new Error("file_id yo'q");
+
+  const info = await tg("getFile", { file_id: f.fid });
+  if (!info || !info.file_path) throw new Error("getFile file_path qaytarmadi");
+  const fileUrl = `https://api.telegram.org/file/bot${TOKEN}/${info.file_path}`;
+
+  const res = await fetch(
+    `https://api.github.com/repos/${GH_REPO_OWNER}/${GH_REPO_NAME}/actions/workflows/${GH_WORKFLOW_FILE}/dispatches`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ghToken}`,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "X-GitHub-Api-Version": "2022-11-28"
+      },
+      body: JSON.stringify({
+        ref: "main",
+        inputs: {
+          task_type: "upload",
+          chat_id: String(f.chat),
+          file_url: fileUrl,
+          file_name: f.name || "chapter.pdf",
+          manga_id: String((s.mg && s.mg._id) || ""),
+          chapter_num: String(s.num || 0),
+          vip_flag: s.vip ? "1" : "0"
+        }
+      })
+    }
+  );
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`GH ${res.status}: ${body.slice(0, 200)}`);
   }
+  return true;
+}
 
   // ---- Alohida Tarjimon moduli ----
   const translator = require("./translator")({ tg, say, edit, db, ADMINS, dlToFile });
