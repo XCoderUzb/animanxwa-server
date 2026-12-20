@@ -25,6 +25,23 @@ if (!BOT_TOKEN || !MONGO_URI || !CHAT_ID || !FILE_URL) {
 
 const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 
+const BLOCKED_GEMINI_MODELS = new Set([
+  "gemini-2.0-flash",
+  "gemini-2.0-flash-lite",
+  "gemini-2.0-flash-exp",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-pro",
+  "gemini-4-argon"
+]);
+
+const GEMINI_FALLBACK_MODELS = [
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-4-hydrogen",
+  "gemini-4-neon"
+];
+
 const TRANSLATOR_SYSTEM_PROMPT = `You are a professional Manhwa, Manhua & Manga translator and cleaner. Translate all visible text into natural, fluent Uzbek (Latin).
 
 1. PROFESSIONAL TRANSLATION
@@ -137,15 +154,14 @@ async function translatePageWithProvider(api, jpegBuf) {
   if (provider === "gemini") {
     const rawModel = String(api.model || "").replace(/^models\//i, "").trim();
     const models = [
-      rawModel && rawModel !== "gemini-2.0-flash" ? rawModel : "",
-      "gemini-2.5-flash",
-      "gemini-2.5-pro",
-      "gemini-2.5-flash-lite"
-    ].filter(Boolean);
+      rawModel && !BLOCKED_GEMINI_MODELS.has(rawModel) ? rawModel : "",
+      ...GEMINI_FALLBACK_MODELS
+    ].filter((v, i, a) => v && a.indexOf(v) === i);
+
     const baseEndpoint = (api.endpoint || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
     let lastErr = null;
 
-    for (const model of [...new Set(models)]) {
+    for (const model of models) {
       const url = baseEndpoint.includes(":generateContent")
         ? `${baseEndpoint}?key=${encodeURIComponent(api.key)}`
         : `${baseEndpoint}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(api.key)}`;
@@ -170,7 +186,7 @@ async function translatePageWithProvider(api, jpegBuf) {
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         const text = data.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("") || "[]";
-        return extractJsonArray(text);
+        return { blocks: extractJsonArray(text), usedModel: model };
       }
       lastErr = new Error(`${model}: ${data.error?.message || `Gemini HTTP ${res.status}`}`);
     }
@@ -185,7 +201,7 @@ async function translatePageWithProvider(api, jpegBuf) {
     const url = api.endpoint && api.endpoint.startsWith("http") ? api.endpoint : defaultUrl;
     const models =
       provider === "openrouter"
-        ? [api.model, "qwen/qwen2.5-vl-72b-instruct:free", "google/gemini-2.5-flash"].filter(Boolean)
+        ? [api.model, "qwen/qwen2.5-vl-72b-instruct:free", "google/gemini-3.8-flash"].filter(Boolean)
         : [api.model, "meta-llama/llama-4-scout-17b-16e-instruct"].filter(Boolean);
 
     const headers = {
@@ -219,7 +235,7 @@ async function translatePageWithProvider(api, jpegBuf) {
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        return extractJsonArray(data.choices?.[0]?.message?.content || "[]");
+        return { blocks: extractJsonArray(data.choices?.[0]?.message?.content || "[]"), usedModel: model };
       }
       lastErr = new Error(data.error?.message || `${provider} HTTP ${res.status}`);
     }
@@ -242,23 +258,24 @@ async function translatePageWithProvider(api, jpegBuf) {
       const errTxt = await res.text().catch(() => "");
       throw new Error(`Torii HTTP ${res.status}: ${errTxt.slice(0, 140)}`);
     }
-    if (ct.includes("image/")) return { translatedImageBuf: Buffer.from(await res.arrayBuffer()) };
+    if (ct.includes("image/")) return { translatedImageBuf: Buffer.from(await res.arrayBuffer()), usedModel: provider };
     const json = await res.json().catch(() => ({}));
-    if (json.image_base64) return { translatedImageBuf: Buffer.from(json.image_base64, "base64") };
-    return extractJsonArray(JSON.stringify(json.blocks || json.results || []));
+    if (json.image_base64) return { translatedImageBuf: Buffer.from(json.image_base64, "base64"), usedModel: provider };
+    return { blocks: extractJsonArray(JSON.stringify(json.blocks || json.results || [])), usedModel: provider };
   }
 
   throw new Error(`Noma'lum provayder: ${provider}`);
 }
 
-async function renderTranslatedPage(jpegBuf, blocksOrResult) {
-  if (blocksOrResult && blocksOrResult.translatedImageBuf) return blocksOrResult.translatedImageBuf;
-  if (!Array.isArray(blocksOrResult) || !blocksOrResult.length) return jpegBuf;
+async function renderTranslatedPage(jpegBuf, result) {
+  if (result && result.translatedImageBuf) return result.translatedImageBuf;
+  const blocks = result && Array.isArray(result.blocks) ? result.blocks : [];
+  if (!blocks.length) return jpegBuf;
 
   const meta = await sharp(jpegBuf).metadata();
   const w = meta.width || 1000;
   const h = meta.height || 1400;
-  const svgParts = blocksOrResult
+  const svgParts = blocks
     .filter(b => Array.isArray(b.box_2d) && b.box_2d.length === 4 && b.uzbek)
     .map(b => {
       const [ymin, xmin, ymax, xmax] = b.box_2d;
@@ -306,15 +323,17 @@ async function runTranslate(client) {
     const doc = await pdfToImgFn(inPdfPath, { scale: 1.5 });
     let pageIdx = 0;
     let translatedPages = 0;
+    let usedModel = activeApi.model || "auto";
     let lastErr = "";
 
     for await (const pngBuf of doc) {
       pageIdx++;
       const jpegBuf = await sharp(pngBuf).resize({ width: 1200, withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer();
-      let result = [];
+      let result = { blocks: [] };
       try {
         result = await translatePageWithProvider(activeApi, jpegBuf);
-        if (Array.isArray(result) && result.length > 0) translatedPages++;
+        if (result.usedModel) usedModel = result.usedModel;
+        if (Array.isArray(result.blocks) && result.blocks.length > 0) translatedPages++;
       } catch (e) {
         lastErr = e.message;
         console.error(`Sahifa ${pageIdx} xatosi (${activeApi.provider}):`, e.message);
@@ -336,7 +355,7 @@ async function runTranslate(client) {
 
     const summary =
       translatedPages > 0
-        ? `✅ <b>7 GB RAM</b> da yakunlandi (${translatedPages}/${pageIdx} sahifada matn topildi)!`
+        ? `✅ <b>7 GB RAM</b> da yakunlandi (${translatedPages}/${pageIdx} sahifada matn topildi, model: <code>${usedModel}</code>)!`
         : `⚠️ PDF yuborildi, lekin <b>${activeApi.provider}</b> sahifalardan JSON qaytarmadi${lastErr ? `: <code>${lastErr.slice(0, 140)}</code>` : "."}`;
     await tgSay(summary);
   } catch (err) {
