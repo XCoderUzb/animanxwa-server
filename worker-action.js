@@ -1,4 +1,4 @@
-// worker-action.js — GitHub Actions (7 GB RAM): pdftoppm + Multi-bob chidamlilik + S3/CDN + MongoDB + Full Info + Tugma
+// worker-action.js — GitHub Actions (7 GB RAM): pdftoppm + Draft (qo'lda Saqlash ✓) + S3/CDN + MongoDB + Translate
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -63,7 +63,11 @@ Return ONLY a valid JSON array:
 [{"uzbek":"natural Uzbek text","box_2d":[ymin,xmin,ymax,xmax]}]
 Coordinates ymin,xmin,ymax,xmax must be integers in range 0..1000. Keep SFX unchanged.`;
 
+// Bot yuborgan CHAPTER_NUM ustuvor; faqat 0 bo'lsa fayl nomidan o'qiydi
 function detectChapterNum(fileName, fallback) {
+  if (Number.isFinite(fallback) && fallback >= 0 && process.env.CHAPTER_NUM !== undefined && process.env.CHAPTER_NUM !== "") {
+    return fallback;
+  }
   const m = String(fileName || "").match(/(\d+(?:\.\d+)?)\s*[-_]?\s*bob/i) || String(fileName || "").match(/chapter\s*[-_]?\s*(\d+(?:\.\d+)?)/i);
   if (m) return Number(m[1]);
   return fallback > 0 ? fallback : 0;
@@ -358,7 +362,7 @@ async function findMangaByAnyId(M, idRaw) {
   return m;
 }
 
-// ---- MUKAMMAL YUKLASH (UPLOAD) ----
+// ---- DRAFT YUKLASH (UPLOAD -> S3/CDN -> worker_uploads, qo'lda "Saqlash ✓" kutadi) ----
 async function runUpload(client) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-up-"));
   const inPath = path.join(tmpDir, "source.bin");
@@ -368,7 +372,7 @@ async function runUpload(client) {
   try {
     const s3Enabled = hasS3();
     msgId = await createProgress(
-      `📦 <b>Bob yuklash boshlandi</b> (7 GB RAM)\n` +
+      `📦 <b>Draft tayyorlash boshlandi</b> (7 GB RAM)\n` +
         `• Fayl: <b>${esc(FILE_NAME)}</b>\n` +
         `• Bob: <b>${CHAPTER_NUM || "?"}</b> · VIP: <b>${VIP_FLAG ? "Ha" : "Yo'q"}</b>\n` +
         `• S3/CDN: <b>${s3Enabled ? "Ulangan ✅" : "Yo'q (faqat kesish)"}</b>\n` +
@@ -385,7 +389,6 @@ async function runUpload(client) {
 
     const db = getDb(client);
     const M = db.collection("mangas");
-    const P = db.collection("pages");
     const manga = await findMangaByAnyId(M, MANGA_ID);
     const isManga = manga && String(manga.type).toLowerCase() === "manga";
 
@@ -480,36 +483,8 @@ async function runUpload(client) {
     }
     const s3Sec = (Date.now() - tS3) / 1000;
 
-    let dbSaved = false;
-    let chapterId = null;
-    if (manga && CHAPTER_NUM > 0 && s3Enabled && s3Uploaded === pagesMeta.length && pagesMeta.length > 0) {
-      const exists = (manga.chapters || []).some(c => Number(c.num) === CHAPTER_NUM);
-      if (!exists) {
-        chapterId = Date.now();
-        await P.insertOne({
-          _id: chapterId,
-          mid: manga._id,
-          pages: pagesMeta.map(x => ({ u: x.u, w: x.w, h: x.h }))
-        });
-        await M.updateOne(
-          { _id: manga._id },
-          {
-            $push: {
-              chapters: {
-                id: chapterId,
-                num: CHAPTER_NUM,
-                vol: 0,
-                season: 0,
-                title: "",
-                vip: VIP_FLAG ? 1 : 0,
-                at: chapterId
-              }
-            }
-          }
-        );
-        dbSaved = true;
-      }
-    }
+    const draftStatus = s3Uploaded === pagesMeta.length && s3Enabled ? "draft_ready" : "sliced_only";
+    const items = pagesMeta.map(x => ({ u: x.u, w: x.w, h: x.h, size: x.size }));
 
     await db.collection("worker_uploads").insertOne({
       chatId: String(CHAT_ID),
@@ -521,11 +496,12 @@ async function runUpload(client) {
       skippedPages,
       slices: pagesMeta.length,
       s3Uploaded,
-      dbSaved,
-      chapterId,
+      dbSaved: false,
+      consumed: false,
       totalBytes: totalSlicesBytes,
-      urls: pagesMeta.map(x => ({ u: x.u, w: x.w, h: x.h })),
-      status: dbSaved ? "published_to_s3_and_db" : s3Uploaded === pagesMeta.length ? "uploaded_to_s3" : "sliced_only",
+      items,
+      urls: items.map(x => ({ u: x.u, w: x.w, h: x.h })),
+      status: draftStatus,
       at: Date.now()
     });
 
@@ -533,11 +509,9 @@ async function runUpload(client) {
     const avgSpeed = totalSec > 0 ? (pageCount / (totalSec / 60)).toFixed(1) : "0";
     const okPages = Math.max(0, pageCount - skippedPages);
     const pctDone = pageCount > 0 ? Math.round((okPages / pageCount) * 100) : 100;
-    const statusLabel = dbSaved
-      ? "✅ Saytga saqlandi (S3 + MongoDB)"
-      : s3Uploaded === pagesMeta.length && s3Enabled
-        ? "☁️ S3/CDN ga yuklandi"
-        : "📦 Faqat kesildi (S3 env sozlanmagan)";
+    const statusLabel = draftStatus === "draft_ready"
+      ? "📦 Draft tayyor (botda «Saqlash ✓» bosing)"
+      : "📦 Faqat kesildi (S3 env sozlanmagan)";
 
     const buttons = [];
     if (SITE_URL) {
@@ -547,13 +521,13 @@ async function runUpload(client) {
     }
 
     const fullInfo =
-      `✅ <b>FULL INFO — ${CHAPTER_NUM || "?"}-bob yuklandi (${pctDone}% tayyor)</b>\n` +
+      `📦 <b>DRAFT TAYYOR — ${esc(FILE_NAME)} (${pctDone}% tayyor)</b>\n` +
       `• Manga: <b>${esc(manga ? manga.title : MANGA_ID || "Noma'lum")}</b>\n` +
       `• Fayl: <b>${esc(FILE_NAME)}</b> (${fmtMb(srcSize)})\n` +
       `• Sahifalar: <b>${okPages}/${pageCount}</b>${skippedPages ? ` (o'tkazildi: ${skippedPages})` : ""} (<b>${pctDone}% tayyor</b>)\n` +
       `• Bo'laklar: <b>${pagesMeta.length} ta WebP</b> (${fmtMb(totalSlicesBytes)})\n` +
       `• S3 yuklash: <b>${s3Uploaded}/${pagesMeta.length}</b>${s3Err ? ` (⚠️ ${esc(s3Err)})` : ""}\n` +
-      `• Holat: <b>${statusLabel}</b>${chapterId ? ` · ID: <code>${chapterId}</code>` : ""}\n` +
+      `• Holat: <b>${statusLabel}</b>\n` +
       `• Jami vaqt: <code>${fmtDur(totalSec)}</code> (~${avgSpeed} sahifa/daq)\n` +
       `• Bosqichlar: Yuklash <code>${fmtDur(dlSec)}</code> · Kesish <code>${fmtDur(cutSec)}</code> · S3 <code>${fmtDur(s3Sec)}</code>`;
 
