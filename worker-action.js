@@ -1,10 +1,11 @@
-// worker-action.js — GitHub Actions (7 GB RAM): Render env'lariga mos Upload (S3/R2 + MongoDB + Full Info) & Translate
+// worker-action.js — GitHub Actions (7 GB RAM): pdftoppm + Multi-bob chidamlilik + S3/CDN + MongoDB + Full Info + Tugma
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
+const { execFileSync } = require("child_process");
 const sharp = require("sharp");
-const { MongoClient } = require("mongodb");
+const { MongoClient, ObjectId } = require("mongodb");
 const { PDFDocument } = require("pdf-lib");
 
 sharp.cache(false);
@@ -18,10 +19,9 @@ const CHAT_ID = process.env.CHAT_ID;
 const FILE_URL = process.env.FILE_URL;
 const FILE_NAME = process.env.FILE_NAME || "chapter.pdf";
 const MANGA_ID = process.env.MANGA_ID || "";
-const CHAPTER_NUM = Number(process.env.CHAPTER_NUM || 0);
+const CHAPTER_NUM_RAW = Number(process.env.CHAPTER_NUM || 0);
 const VIP_FLAG = process.env.VIP_FLAG === "1";
 
-// Render env'lariga mos S3 / R2 sozlamalari
 const S3_BUCKET = process.env.S3_BUCKET || process.env.R2_BUCKET || "";
 const S3_ENDPOINT = (process.env.S3_ENDPOINT || "").replace(/\/+$/, "");
 const S3_KEY = process.env.S3_KEY || process.env.R2_ACCESS_KEY_ID || "";
@@ -62,6 +62,14 @@ const TRANSLATOR_SYSTEM_PROMPT = `You are a professional Manhwa, Manhua & Manga 
 Return ONLY a valid JSON array:
 [{"uzbek":"natural Uzbek text","box_2d":[ymin,xmin,ymax,xmax]}]
 Coordinates ymin,xmin,ymax,xmax must be integers in range 0..1000. Keep SFX unchanged.`;
+
+function detectChapterNum(fileName, fallback) {
+  const m = String(fileName || "").match(/(\d+(?:\.\d+)?)\s*[-_]?\s*bob/i) || String(fileName || "").match(/chapter\s*[-_]?\s*(\d+(?:\.\d+)?)/i);
+  if (m) return Number(m[1]);
+  return fallback > 0 ? fallback : 0;
+}
+
+const CHAPTER_NUM = detectChapterNum(FILE_NAME, CHAPTER_NUM_RAW);
 
 function fmtDur(sec) {
   const s = Math.max(0, Math.round(sec));
@@ -108,7 +116,7 @@ async function createProgress(text, replyMarkup = null) {
 
 async function updateProgress(messageId, text, replyMarkup = null) {
   if (!messageId) return createProgress(text, replyMarkup);
-  const j = await tgCall("editMessageText", {
+  await tgCall("editMessageText", {
     chat_id: CHAT_ID,
     message_id: messageId,
     text,
@@ -116,7 +124,7 @@ async function updateProgress(messageId, text, replyMarkup = null) {
     link_preview_options: { is_disabled: true },
     ...(replyMarkup ? { reply_markup: replyMarkup } : {})
   });
-  return j?.ok ? messageId : messageId;
+  return messageId;
 }
 
 async function tgSay(text, replyMarkup = null) {
@@ -214,6 +222,59 @@ async function uploadToS3(key, buf, contentType = "image/webp") {
   return CDN_URL ? `${CDN_URL}/${encodedKey}` : url;
 }
 
+// ---- Xavfsiz PDF -> PNG iterator (pdftoppm + pdf-to-img fallback) ----
+function hasPdftoppm() {
+  try {
+    execFileSync("pdftoppm", ["-v"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function* iterPdfPagesSafe(inPath, tmpDir, initialScale = 1.45) {
+  const pagesDir = path.join(tmpDir, "pdf_pages");
+  fs.mkdirSync(pagesDir, { recursive: true });
+
+  if (hasPdftoppm()) {
+    for (const sc of [initialScale, 1.0, 0.75]) {
+      const prefix = path.join(pagesDir, `p_${sc}`);
+      const dpi = Math.max(72, Math.round(104 * sc));
+      try {
+        execFileSync("pdftoppm", ["-png", "-r", String(dpi), inPath, prefix], {
+          stdio: "pipe",
+          maxBuffer: 50 * 1024 * 1024
+        });
+        const files = fs
+          .readdirSync(pagesDir)
+          .filter(f => f.startsWith(`p_${sc}-`) && f.endsWith(".png"))
+          .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        if (files.length) {
+          for (const f of files) {
+            yield fs.readFileSync(path.join(pagesDir, f));
+          }
+          return;
+        }
+      } catch (e) {
+        console.warn(`pdftoppm dpi=${dpi} xato:`, e.message);
+      }
+    }
+  }
+
+  const { pdf: pdfToImgFn } = await import("pdf-to-img");
+  for (const sc of [initialScale, 1.0, 0.75]) {
+    try {
+      const doc = await pdfToImgFn(inPath, { scale: sc });
+      for await (const pngBuf of doc) {
+        yield pngBuf;
+      }
+      return;
+    } catch (e) {
+      console.warn(`pdf-to-img scale=${sc} xato:`, e.message);
+    }
+  }
+}
+
 // ---- Rasm kesish (WebP 16383px himoyasi bilan) ----
 async function findSafeCutY(imgBuf, width, startY, endY) {
   const hb = Math.min(200, endY - startY - 400);
@@ -287,6 +348,16 @@ function getDb(client) {
   return DB_NAME ? client.db(DB_NAME) : client.db();
 }
 
+async function findMangaByAnyId(M, idRaw) {
+  if (!idRaw) return null;
+  let m = await M.findOne({ _id: idRaw }).catch(() => null);
+  if (!m && /^\d+$/.test(idRaw)) m = await M.findOne({ _id: Number(idRaw) }).catch(() => null);
+  if (!m && ObjectId.isValid(idRaw)) m = await M.findOne({ _id: new ObjectId(idRaw) }).catch(() => null);
+  if (!m && /^\d+$/.test(idRaw)) m = await M.findOne({ id: Number(idRaw) }).catch(() => null);
+  if (!m) m = await M.findOne({ id: idRaw }).catch(() => null);
+  return m;
+}
+
 // ---- MUKAMMAL YUKLASH (UPLOAD) ----
 async function runUpload(client) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-up-"));
@@ -315,52 +386,52 @@ async function runUpload(client) {
     const db = getDb(client);
     const M = db.collection("mangas");
     const P = db.collection("pages");
-    let manga = null;
-    if (MANGA_ID) {
-      manga = await M.findOne({ _id: MANGA_ID }).catch(() => null);
-      if (!manga && /^\d+$/.test(MANGA_ID)) {
-        manga = await M.findOne({ _id: Number(MANGA_ID) }).catch(() => null);
-      }
-    }
+    const manga = await findMangaByAnyId(M, MANGA_ID);
     const isManga = manga && String(manga.type).toLowerCase() === "manga";
 
     const tCut = Date.now();
-    const { pdf: pdfToImgFn } = await import("pdf-to-img");
-    const doc = await pdfToImgFn(inPath, { scale: 1.45 });
-    const totalPages = doc.length || 0;
+    const isPdf = srcBuf.subarray(0, 5).toString("latin1") === "%PDF-";
+    const sources = isPdf ? iterPdfPagesSafe(inPath, tmpDir, 1.45) : [srcBuf];
 
     let pageCount = 0;
+    let skippedPages = 0;
     let totalSlicesBytes = 0;
     const pagesMeta = [];
     let lastEdit = 0;
 
-    const isPdf = srcBuf.subarray(0, 5).toString("latin1") === "%PDF-";
-    const sources = isPdf ? doc : [srcBuf];
-
     for await (const pngBuf of sources) {
       pageCount++;
-      const slices = await slicePngToWebp(pngBuf, isManga);
-      for (const sl of slices) {
-        const idx = pagesMeta.length;
-        const key = `p/${Date.now().toString(36)}-${crypto.randomBytes(5).toString("hex")}-${idx}.webp`;
-        const localFile = path.join(tmpDir, `${idx}.webp`);
-        fs.writeFileSync(localFile, sl.buf);
-        totalSlicesBytes += sl.size;
-        pagesMeta.push({ key, u: "", w: sl.w, h: sl.h, size: sl.size, localFile });
+      try {
+        const slices = await slicePngToWebp(pngBuf, isManga);
+        for (const sl of slices) {
+          const idx = pagesMeta.length;
+          const key = `p/${Date.now().toString(36)}-${crypto.randomBytes(5).toString("hex")}-${idx}.webp`;
+          const localFile = path.join(tmpDir, `${idx}.webp`);
+          fs.writeFileSync(localFile, sl.buf);
+          totalSlicesBytes += sl.size;
+          pagesMeta.push({ key, u: "", w: sl.w, h: sl.h, size: sl.size, localFile });
+        }
+      } catch (pageErr) {
+        skippedPages++;
+        console.error(`Sahifa ${pageCount} o'tkazib yuborildi (${FILE_NAME}):`, pageErr.message);
+        continue;
       }
 
-      if (Date.now() - lastEdit > 2500 || pageCount === totalPages) {
+      if (Date.now() - lastEdit > 2500) {
         lastEdit = Date.now();
         const elapsed = (Date.now() - tStart) / 1000;
-        const pct = totalPages ? Math.min(80, Math.round((pageCount / totalPages) * 80)) : 0;
-        const eta = totalPages ? Math.max(0, (totalPages - pageCount) * (elapsed / pageCount)) : 0;
         msgId = await updateProgress(
           msgId,
           `📦 <b>Bob kesilmoqda</b> (${esc(FILE_NAME)})\n` +
-            `• Sahifalar: <b>${pageCount}/${totalPages || "?"}</b> · Bo'laklar: <b>${pagesMeta.length}</b> (${fmtMb(totalSlicesBytes)})\n` +
-            `• Holat: <b>${pct}% tayyor</b> · Qoldi: ~<code>${totalPages ? fmtDur(eta) : "?"}</code>`
+            `• Sahifalar: <b>${pageCount}</b> (o'tkazildi: <b>${skippedPages}</b>)\n` +
+            `• Bo'laklar: <b>${pagesMeta.length}</b> (${fmtMb(totalSlicesBytes)})\n` +
+            `• O'tdi: <code>${fmtDur(elapsed)}</code>`
         );
       }
+    }
+
+    if (!pagesMeta.length) {
+      throw new Error(`Birorta ham sahifa kesilmadi (skipped=${skippedPages})`);
     }
     const cutSec = (Date.now() - tCut) / 1000;
 
@@ -447,37 +518,47 @@ async function runUpload(client) {
       vip: VIP_FLAG ? 1 : 0,
       fileName: FILE_NAME,
       pages: pageCount,
+      skippedPages,
       slices: pagesMeta.length,
       s3Uploaded,
       dbSaved,
       chapterId,
       totalBytes: totalSlicesBytes,
+      urls: pagesMeta.map(x => ({ u: x.u, w: x.w, h: x.h })),
       status: dbSaved ? "published_to_s3_and_db" : s3Uploaded === pagesMeta.length ? "uploaded_to_s3" : "sliced_only",
       at: Date.now()
     });
 
     const totalSec = (Date.now() - tStart) / 1000;
     const avgSpeed = totalSec > 0 ? (pageCount / (totalSec / 60)).toFixed(1) : "0";
+    const okPages = Math.max(0, pageCount - skippedPages);
+    const pctDone = pageCount > 0 ? Math.round((okPages / pageCount) * 100) : 100;
     const statusLabel = dbSaved
       ? "✅ Saytga saqlandi (S3 + MongoDB)"
       : s3Uploaded === pagesMeta.length && s3Enabled
         ? "☁️ S3/CDN ga yuklandi"
         : "📦 Faqat kesildi (S3 env sozlanmagan)";
 
-    const siteLink = SITE_URL && manga ? `\n• Sayt: <code>${esc(SITE_URL)}</code>` : "";
+    const buttons = [];
+    if (SITE_URL) {
+      buttons.push([{ text: "🌐 Saytni ochish", url: SITE_URL }]);
+    } else if (pagesMeta[0]?.u) {
+      buttons.push([{ text: "🖼 1-sahifani ko'rish", url: pagesMeta[0].u }]);
+    }
+
     const fullInfo =
-      `✅ <b>FULL INFO — ${CHAPTER_NUM || "?"}-bob yuklandi (100% tayyor)</b>\n` +
+      `✅ <b>FULL INFO — ${CHAPTER_NUM || "?"}-bob yuklandi (${pctDone}% tayyor)</b>\n` +
       `• Manga: <b>${esc(manga ? manga.title : MANGA_ID || "Noma'lum")}</b>\n` +
       `• Fayl: <b>${esc(FILE_NAME)}</b> (${fmtMb(srcSize)})\n` +
-      `• Sahifalar: <b>${pageCount}/${totalPages || pageCount}</b> (<b>100% tayyor</b>)\n` +
+      `• Sahifalar: <b>${okPages}/${pageCount}</b>${skippedPages ? ` (o'tkazildi: ${skippedPages})` : ""} (<b>${pctDone}% tayyor</b>)\n` +
       `• Bo'laklar: <b>${pagesMeta.length} ta WebP</b> (${fmtMb(totalSlicesBytes)})\n` +
       `• S3 yuklash: <b>${s3Uploaded}/${pagesMeta.length}</b>${s3Err ? ` (⚠️ ${esc(s3Err)})` : ""}\n` +
       `• Holat: <b>${statusLabel}</b>${chapterId ? ` · ID: <code>${chapterId}</code>` : ""}\n` +
       `• Jami vaqt: <code>${fmtDur(totalSec)}</code> (~${avgSpeed} sahifa/daq)\n` +
-      `• Bosqichlar: Yuklash <code>${fmtDur(dlSec)}</code> · Kesish <code>${fmtDur(cutSec)}</code> · S3 <code>${fmtDur(s3Sec)}</code>` +
-      siteLink;
+      `• Bosqichlar: Yuklash <code>${fmtDur(dlSec)}</code> · Kesish <code>${fmtDur(cutSec)}</code> · S3 <code>${fmtDur(s3Sec)}</code>`;
 
-    msgId = await updateProgress(msgId, fullInfo);
+    const markup = buttons.length ? { inline_keyboard: buttons } : null;
+    msgId = await updateProgress(msgId, fullInfo, markup);
   } catch (err) {
     await tgSay(`❌ <b>Upload worker xatosi</b> (${esc(FILE_NAME)}): <code>${esc(err.message)}</code>`);
     process.exitCode = 1;
@@ -639,13 +720,10 @@ async function runTranslate(client) {
     const inPdfPath = path.join(tmpDir, "input.pdf");
     fs.writeFileSync(inPdfPath, Buffer.from(await dlRes.arrayBuffer()));
 
-    const { pdf: pdfToImgFn } = await import("pdf-to-img");
     const outDoc = await PDFDocument.create();
-    const doc = await pdfToImgFn(inPdfPath, { scale: 1.4 });
-    const totalPages = doc.length || 0;
     let pageIdx = 0, translatedPages = 0, usedModel = activeApi.model || "auto", lastEdit = 0;
 
-    for await (const pngBuf of doc) {
+    for await (const pngBuf of iterPdfPagesSafe(inPdfPath, tmpDir, 1.4)) {
       pageIdx++;
       const jpegBuf = await sharp(pngBuf, { limitInputPixels: false }).resize({ width: 1200, withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer();
       let res = { blocks: [] };
@@ -661,14 +739,12 @@ async function runTranslate(client) {
       const p = outDoc.addPage([jpg.width, jpg.height]);
       p.drawImage(jpg, { x: 0, y: 0, width: jpg.width, height: jpg.height });
 
-      if (Date.now() - lastEdit > 2500 || pageIdx === totalPages) {
+      if (Date.now() - lastEdit > 2500) {
         lastEdit = Date.now();
         const elapsed = (Date.now() - tStart) / 1000;
-        const pct = totalPages ? Math.round((pageIdx / totalPages) * 100) : 0;
-        const eta = totalPages ? Math.max(0, (totalPages - pageIdx) * (elapsed / pageIdx)) : 0;
         msgId = await updateProgress(
           msgId,
-          `⚙️ <b>Tarjima</b> (${esc(baseName)})\n• Sahifalar: <b>${pageIdx}/${totalPages || "?"}</b> (${translatedPages} tarjima)\n• <b>${pct}% tayyor</b> · Qoldi: ~<code>${totalPages ? fmtDur(eta) : "?"}</code>`
+          `⚙️ <b>Tarjima</b> (${esc(baseName)})\n• Sahifalar: <b>${pageIdx}</b> (${translatedPages} tarjima)\n• O'tdi: <code>${fmtDur(elapsed)}</code>`
         );
       }
     }
