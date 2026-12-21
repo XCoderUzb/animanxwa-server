@@ -4,40 +4,35 @@ on:
   workflow_dispatch:
     inputs:
       task_type:
-        description: "Vazifa turi: translate yoki upload"
+        description: "Vazifa turi: upload yoki translate"
         required: true
-        type: string
+        default: "upload"
       chat_id:
         description: "Telegram Chat ID"
         required: true
-        type: string
       file_url:
-        description: "PDF yoki faylning vaqtinchalik havolasi (R2/Telegram/Drive)"
+        description: "Fayl URL (Telegram / to'g'ridan-to'g'ri)"
         required: true
-        type: string
       file_name:
         description: "Fayl nomi"
         required: true
-        type: string
+        default: "chapter.pdf"
       manga_id:
-        description: "Manga ID (upload uchun)"
+        description: "Manga ID"
         required: false
         default: ""
-        type: string
       chapter_num:
-        description: "Bob raqami (upload uchun)"
+        description: "Bob raqami"
         required: false
         default: "0"
-        type: string
       vip_flag:
-        description: "VIP 1 yoki 0 (upload uchun)"
+        description: "VIP (1 yoki 0)"
         required: false
         default: "0"
-        type: string
 
 jobs:
   run-worker:
-    runs-on: ubuntu-latest # 7 GB RAM, bepul
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Kodi yuklab olish
@@ -48,8 +43,11 @@ jobs:
         with:
           node-version: "20"
 
+      - name: Poppler (pdftoppm) o'rnatish
+        run: sudo apt-get update -y && sudo apt-get install -y poppler-utils
+
       - name: Paketlarni o'rnatish
-        run: npm install --no-audit --no-fund
+        run: npm install --no-audit --no-fund sharp mongodb pdf-lib pdf-to-img
 
       - name: Vazifani bajarish (7 GB RAM)
         env:
