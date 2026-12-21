@@ -1,4 +1,4 @@
-// worker-action.js — GitHub Actions (7 GB RAM): Mukammal Upload (R2 + MongoDB + Full Info) & Translate
+// worker-action.js — GitHub Actions (7 GB RAM): Render env'lariga mos Upload (S3/R2 + MongoDB + Full Info) & Translate
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -11,7 +11,7 @@ sharp.cache(false);
 sharp.concurrency(2);
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
-const MONGO_URI = process.env.MONGO_URI;
+const MONGODB_URI = process.env.MONGODB_URI || process.env.MONGO_URI;
 const DB_NAME = process.env.MONGO_DB_NAME || "";
 const TASK_TYPE = (process.env.TASK_TYPE || "upload").toLowerCase();
 const CHAT_ID = process.env.CHAT_ID;
@@ -21,15 +21,16 @@ const MANGA_ID = process.env.MANGA_ID || "";
 const CHAPTER_NUM = Number(process.env.CHAPTER_NUM || 0);
 const VIP_FLAG = process.env.VIP_FLAG === "1";
 
-// Ixtiyoriy R2 (S3 REST / AWS SDK bo'lmasa ham ishlaydigan yengil S3 signer)
-const R2_ACCOUNT_ID = process.env.R2_ACCOUNT_ID || "";
-const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID || "";
-const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY || "";
-const R2_BUCKET = process.env.R2_BUCKET || "";
-const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || "").replace(/\/+$/, "");
+// Render env'lariga mos S3 / R2 sozlamalari
+const S3_BUCKET = process.env.S3_BUCKET || process.env.R2_BUCKET || "";
+const S3_ENDPOINT = (process.env.S3_ENDPOINT || "").replace(/\/+$/, "");
+const S3_KEY = process.env.S3_KEY || process.env.R2_ACCESS_KEY_ID || "";
+const S3_SECRET = process.env.S3_SECRET || process.env.R2_SECRET_ACCESS_KEY || "";
+const CDN_URL = (process.env.CDN_URL || process.env.R2_PUBLIC_URL || "").replace(/\/+$/, "");
+const SITE_URL = (process.env.SITE_URL || "").replace(/\/+$/, "");
 
-if (!BOT_TOKEN || !MONGO_URI || !CHAT_ID || !FILE_URL) {
-  console.error("Kerakli env o'zgaruvchilari yetishmayapti!");
+if (!BOT_TOKEN || !MONGODB_URI || !CHAT_ID || !FILE_URL) {
+  console.error("Kerakli env o'zgaruvchilari yetishmayapti (BOT_TOKEN, MONGODB_URI, CHAT_ID, FILE_URL)!");
   process.exit(1);
 }
 
@@ -132,9 +133,29 @@ async function tgSay(text, replyMarkup = null) {
   }
 }
 
-// ---- Cloudflare R2 (AWS Signature V4) ----
-function hasR2() {
-  return Boolean(R2_ACCOUNT_ID && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY && R2_BUCKET);
+// ---- S3 / Cloudflare R2 (AWS Signature V4) ----
+function resolveS3Endpoint() {
+  if (S3_ENDPOINT) {
+    try {
+      const u = new URL(S3_ENDPOINT);
+      const pathname = u.pathname.replace(/\/+$/, "");
+      const hasBucketInPath = pathname === `/${S3_BUCKET}` || pathname.startsWith(`/${S3_BUCKET}/`);
+      return {
+        host: u.host,
+        basePath: hasBucketInPath ? pathname : `${pathname}/${S3_BUCKET}`.replace(/\/+/g, "/"),
+        origin: `${u.protocol}//${u.host}`
+      };
+    } catch {
+      // fallback pastda
+    }
+  }
+  const acc = process.env.R2_ACCOUNT_ID || "";
+  const host = `${acc}.r2.cloudflarestorage.com`;
+  return { host, basePath: `/${S3_BUCKET}`, origin: `https://${host}` };
+}
+
+function hasS3() {
+  return Boolean(S3_BUCKET && S3_KEY && S3_SECRET && (S3_ENDPOINT || process.env.R2_ACCOUNT_ID));
 }
 
 function hmac(key, data, enc) {
@@ -145,12 +166,13 @@ function sha256Hex(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
-async function uploadToR2(key, buf, contentType = "image/webp") {
+async function uploadToS3(key, buf, contentType = "image/webp") {
   const region = "auto";
   const service = "s3";
-  const host = `${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
+  const { host, basePath, origin } = resolveS3Endpoint();
   const encodedKey = key.split("/").map(encodeURIComponent).join("/");
-  const url = `https://${host}/${R2_BUCKET}/${encodedKey}`;
+  const canonicalUri = `${basePath}/${encodedKey}`.replace(/\/+/g, "/");
+  const url = `${origin}${canonicalUri}`;
 
   const now = new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
@@ -163,11 +185,11 @@ async function uploadToR2(key, buf, contentType = "image/webp") {
     `x-amz-content-sha256:${payloadHash}\n` +
     `x-amz-date:${amzDate}\n`;
   const signedHeaders = "content-type;host;x-amz-content-sha256;x-amz-date";
-  const canonicalRequest = `PUT\n/${R2_BUCKET}/${encodedKey}\n\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
+  const canonicalRequest = `PUT\n${canonicalUri}\n\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
   const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
   const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${credentialScope}\n${sha256Hex(Buffer.from(canonicalRequest))}`;
 
-  const kDate = hmac(`AWS4${R2_SECRET_ACCESS_KEY}`, dateStamp);
+  const kDate = hmac(`AWS4${S3_SECRET}`, dateStamp);
   const kRegion = hmac(kDate, region);
   const kService = hmac(kRegion, service);
   const kSigning = hmac(kService, "aws4_request");
@@ -179,17 +201,17 @@ async function uploadToR2(key, buf, contentType = "image/webp") {
       "Content-Type": contentType,
       "x-amz-content-sha256": payloadHash,
       "x-amz-date": amzDate,
-      Authorization: `AWS4-HMAC-SHA256 Credential=${R2_ACCESS_KEY_ID}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`
+      Authorization: `AWS4-HMAC-SHA256 Credential=${S3_KEY}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`
     },
     body: buf
   });
 
   if (!res.ok) {
     const errTxt = await res.text().catch(() => "");
-    throw new Error(`R2 PUT ${res.status}: ${errTxt.slice(0, 140)}`);
+    throw new Error(`S3 PUT ${res.status}: ${errTxt.slice(0, 140)}`);
   }
 
-  return R2_PUBLIC_URL ? `${R2_PUBLIC_URL}/${encodedKey}` : url;
+  return CDN_URL ? `${CDN_URL}/${encodedKey}` : url;
 }
 
 // ---- Rasm kesish (WebP 16383px himoyasi bilan) ----
@@ -273,16 +295,15 @@ async function runUpload(client) {
   let msgId = null;
 
   try {
-    const r2Enabled = hasR2();
+    const s3Enabled = hasS3();
     msgId = await createProgress(
       `📦 <b>Bob yuklash boshlandi</b> (7 GB RAM)\n` +
         `• Fayl: <b>${esc(FILE_NAME)}</b>\n` +
         `• Bob: <b>${CHAPTER_NUM || "?"}</b> · VIP: <b>${VIP_FLAG ? "Ha" : "Yo'q"}</b>\n` +
-        `• R2: <b>${r2Enabled ? "Ulangan ✅" : "Yo'q (faqat kesish)"}</b>\n` +
+        `• S3/CDN: <b>${s3Enabled ? "Ulangan ✅" : "Yo'q (faqat kesish)"}</b>\n` +
         `• Holat: 0% tayyor`
     );
 
-    // 1. Faylni yuklab olish
     const tDl = Date.now();
     const dlRes = await fetch(FILE_URL);
     if (!dlRes.ok) throw new Error(`Faylni yuklab bo'lmadi: HTTP ${dlRes.status}`);
@@ -291,7 +312,6 @@ async function runUpload(client) {
     const dlSec = (Date.now() - tDl) / 1000;
     const srcSize = srcBuf.length;
 
-    // 2. Manga ma'lumotini olish (agar MANGA_ID bor bo'lsa)
     const db = getDb(client);
     const M = db.collection("mangas");
     const P = db.collection("pages");
@@ -304,7 +324,6 @@ async function runUpload(client) {
     }
     const isManga = manga && String(manga.type).toLowerCase() === "manga";
 
-    // 3. PDF -> PNG -> WebP bo'laklar
     const tCut = Date.now();
     const { pdf: pdfToImgFn } = await import("pdf-to-img");
     const doc = await pdfToImgFn(inPath, { scale: 1.45 });
@@ -312,7 +331,7 @@ async function runUpload(client) {
 
     let pageCount = 0;
     let totalSlicesBytes = 0;
-    const pagesMeta = []; // { key, u, w, h, size, buf }
+    const pagesMeta = [];
     let lastEdit = 0;
 
     const isPdf = srcBuf.subarray(0, 5).toString("latin1") === "%PDF-";
@@ -345,15 +364,14 @@ async function runUpload(client) {
     }
     const cutSec = (Date.now() - tCut) / 1000;
 
-    // 4. R2 ga parallel yuklash (4 worker)
-    const tR2 = Date.now();
-    let r2Uploaded = 0;
-    let r2Err = "";
+    const tS3 = Date.now();
+    let s3Uploaded = 0;
+    let s3Err = "";
 
-    if (r2Enabled && pagesMeta.length) {
+    if (s3Enabled && pagesMeta.length) {
       let cursor = 0;
       const concurrency = 4;
-      const r2Worker = async () => {
+      const s3Worker = async () => {
         while (cursor < pagesMeta.length) {
           const i = cursor++;
           const item = pagesMeta[i];
@@ -362,7 +380,7 @@ async function runUpload(client) {
           let lastE = null;
           for (let attempt = 1; attempt <= 3; attempt++) {
             try {
-              url = await uploadToR2(item.key, buf, "image/webp");
+              url = await uploadToS3(item.key, buf, "image/webp");
               break;
             } catch (e) {
               lastE = e;
@@ -371,31 +389,29 @@ async function runUpload(client) {
           }
           if (url) {
             item.u = url;
-            r2Uploaded++;
+            s3Uploaded++;
           } else {
-            r2Err = lastE ? lastE.message : "R2 xato";
+            s3Err = lastE ? lastE.message : "S3 xato";
             throw lastE;
           }
           if (i % 5 === 0 || i === pagesMeta.length - 1) {
-            const pct = 80 + Math.round((r2Uploaded / pagesMeta.length) * 18);
+            const pct = 80 + Math.round((s3Uploaded / pagesMeta.length) * 18);
             msgId = await updateProgress(
               msgId,
-              `☁️ <b>R2 ga yuklanmoqda</b> (${esc(FILE_NAME)})\n` +
-                `• Bo'laklar: <b>${r2Uploaded}/${pagesMeta.length}</b>\n` +
+              `☁️ <b>S3/CDN ga yuklanmoqda</b> (${esc(FILE_NAME)})\n` +
+                `• Bo'laklar: <b>${s3Uploaded}/${pagesMeta.length}</b>\n` +
                 `• Holat: <b>${pct}% tayyor</b>`
             );
           }
         }
       };
-
-      await Promise.all(Array.from({ length: concurrency }, r2Worker));
+      await Promise.all(Array.from({ length: concurrency }, s3Worker));
     }
-    const r2Sec = (Date.now() - tR2) / 1000;
+    const s3Sec = (Date.now() - tS3) / 1000;
 
-    // 5. MongoDB ga yozish
     let dbSaved = false;
     let chapterId = null;
-    if (manga && CHAPTER_NUM > 0 && r2Enabled && r2Uploaded === pagesMeta.length && pagesMeta.length > 0) {
+    if (manga && CHAPTER_NUM > 0 && s3Enabled && s3Uploaded === pagesMeta.length && pagesMeta.length > 0) {
       const exists = (manga.chapters || []).some(c => Number(c.num) === CHAPTER_NUM);
       if (!exists) {
         chapterId = Date.now();
@@ -432,32 +448,34 @@ async function runUpload(client) {
       fileName: FILE_NAME,
       pages: pageCount,
       slices: pagesMeta.length,
-      r2Uploaded,
+      s3Uploaded,
       dbSaved,
       chapterId,
       totalBytes: totalSlicesBytes,
-      status: dbSaved ? "published_to_r2_and_db" : r2Uploaded === pagesMeta.length ? "uploaded_to_r2" : "sliced_only",
+      status: dbSaved ? "published_to_s3_and_db" : s3Uploaded === pagesMeta.length ? "uploaded_to_s3" : "sliced_only",
       at: Date.now()
     });
 
     const totalSec = (Date.now() - tStart) / 1000;
     const avgSpeed = totalSec > 0 ? (pageCount / (totalSec / 60)).toFixed(1) : "0";
     const statusLabel = dbSaved
-      ? "✅ Saytga saqlandi (R2 + MongoDB)"
-      : r2Uploaded === pagesMeta.length && r2Enabled
-        ? "☁️ R2 ga yuklandi"
-        : "📦 Faqat kesildi (R2 env sozlanmagan)";
+      ? "✅ Saytga saqlandi (S3 + MongoDB)"
+      : s3Uploaded === pagesMeta.length && s3Enabled
+        ? "☁️ S3/CDN ga yuklandi"
+        : "📦 Faqat kesildi (S3 env sozlanmagan)";
 
+    const siteLink = SITE_URL && manga ? `\n• Sayt: <code>${esc(SITE_URL)}</code>` : "";
     const fullInfo =
       `✅ <b>FULL INFO — ${CHAPTER_NUM || "?"}-bob yuklandi (100% tayyor)</b>\n` +
       `• Manga: <b>${esc(manga ? manga.title : MANGA_ID || "Noma'lum")}</b>\n` +
       `• Fayl: <b>${esc(FILE_NAME)}</b> (${fmtMb(srcSize)})\n` +
       `• Sahifalar: <b>${pageCount}/${totalPages || pageCount}</b> (<b>100% tayyor</b>)\n` +
       `• Bo'laklar: <b>${pagesMeta.length} ta WebP</b> (${fmtMb(totalSlicesBytes)})\n` +
-      `• R2 yuklash: <b>${r2Uploaded}/${pagesMeta.length}</b>${r2Err ? ` (⚠️ ${esc(r2Err)})` : ""}\n` +
+      `• S3 yuklash: <b>${s3Uploaded}/${pagesMeta.length}</b>${s3Err ? ` (⚠️ ${esc(s3Err)})` : ""}\n` +
       `• Holat: <b>${statusLabel}</b>${chapterId ? ` · ID: <code>${chapterId}</code>` : ""}\n` +
       `• Jami vaqt: <code>${fmtDur(totalSec)}</code> (~${avgSpeed} sahifa/daq)\n` +
-      `• Bosqichlar: Yuklash <code>${fmtDur(dlSec)}</code> · Kesish <code>${fmtDur(cutSec)}</code> · R2 <code>${fmtDur(r2Sec)}</code>`;
+      `• Bosqichlar: Yuklash <code>${fmtDur(dlSec)}</code> · Kesish <code>${fmtDur(cutSec)}</code> · S3 <code>${fmtDur(s3Sec)}</code>` +
+      siteLink;
 
     msgId = await updateProgress(msgId, fullInfo);
   } catch (err) {
@@ -674,7 +692,7 @@ async function runTranslate(client) {
 }
 
 (async () => {
-  const client = new MongoClient(MONGO_URI);
+  const client = new MongoClient(MONGODB_URI);
   await client.connect();
   try {
     if (TASK_TYPE === "translate") await runTranslate(client);
