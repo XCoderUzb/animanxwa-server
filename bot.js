@@ -32,6 +32,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const CUT = 1500;
   const LIMIT = 2 * 1024 * 1024 * 1024;
   const SS = new Map();
+  const WU = db && db.collection("worker_uploads");
 
   let pcSeen = 0;
   const pcOnline = () => Date.now() - pcSeen < 40000;
@@ -63,6 +64,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const esc = s => String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
   const slug = t => String(t).toLowerCase().replace(/[ʻ'’‘`]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   const SAVEKB = [[{ text: "Saqlash ✓", callback_data: "save" }, { text: "Bekor ✕", callback_data: "cancel" }]];
+  const DRAFTKB = [[{ text: "Draftlarni tekshirish / Saqlash ✓", callback_data: "check_drafts" }, { text: "Bekor ✕", callback_data: "cancel" }]];
 
   const fresh = () => ({ step: "link", files: [], errs: [], q: Promise.resolve(), pending: 0, busy: false, dir: null, mg: null, num: null, t: null });
   const sess = id => { let s = SS.get(id); if (!s) SS.set(id, s = fresh()); return s; };
@@ -167,6 +169,53 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       throw new Error(`GH ${res.status}: ${body.slice(0, 200)}`);
     }
     return true;
+  }
+
+  async function pullWorkerDrafts(id, s) {
+    if (!WU || !s.mg) return [];
+    const docs = await WU.find({
+      chatId: String(id),
+      mangaId: s.mg._id,
+      status: { $in: ["draft_ready", "uploaded_to_s3"] },
+      consumed: { $ne: true }
+    }).sort({ at: 1 }).toArray();
+
+    if (!docs.length) return [];
+
+    if (!s.multi) {
+      const newItems = docs.flatMap(d => (d.items || d.urls || []).filter(x => x && x.u));
+      if (!newItems.length) return [];
+      const existing = s.files.find(f => f.mergedDraft);
+      if (existing) {
+        existing.out.push(...newItems.map(x => ({ u: x.u, w: x.w || 1200, h: x.h || 1600, size: x.size || 0 })));
+        existing.name += " + " + docs.map(d => d.fileName).join(" + ");
+      } else {
+        s.files = s.files.filter(f => !f.ghDispatched);
+        s.files.push({
+          mid: docs[0].at || Date.now(),
+          name: docs.map(d => d.fileName).join(" + "),
+          mergedDraft: true,
+          out: newItems.map(x => ({ u: x.u, w: x.w || 1200, h: x.h || 1600, size: x.size || 0 }))
+        });
+      }
+    } else {
+      s.files = s.files.filter(f => !f.ghDispatched);
+      docs.forEach((d, i) => {
+        const items = (d.items || d.urls || []).filter(x => x && x.u);
+        if (!items.length) return;
+        s.files.push({
+          mid: d.at || Date.now() + i,
+          name: d.fileName || `bob_${i + 1}.pdf`,
+          out: items.map(x => ({ u: x.u, w: x.w || 1200, h: x.h || 1600, size: x.size || 0 }))
+        });
+      });
+    }
+
+    await WU.updateMany(
+      { _id: { $in: docs.map(d => d._id) } },
+      { $set: { consumed: true, consumedAt: Date.now() } }
+    );
+    return docs;
   }
 
   const translator = require("./translator")({ tg, say, edit, db, ADMINS, dlToFile });
@@ -478,7 +527,11 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   function status(id, s) {
     if (SS.get(id) !== s || s.pending || s.busy) return;
     if (s.files.some(f => f.ghDispatched)) {
-      return say(id, "🚀 Fayl(lar) GitHub Actions (7 GB RAM) ga kesish uchun yuborildi. Yakunlangach xabar keladi.");
+      return say(
+        id,
+        "🚀 Fayl(lar) GitHub Actions (7 GB RAM) ga kesish uchun yuborildi.\nYakunlangach pastdagi tugmani bosib draftlarni tekshiring va «Saqlash ✓» bilan saytga qo'shing.",
+        DRAFTKB
+      );
     }
     const ok = s.files.filter(f => f.out);
     const n = ok.reduce((a, f) => a + f.out.length, 0);
@@ -974,7 +1027,23 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       if (!s) return say(id, "Havola kiriting.");
       if (s.busy) return;
       if (d == "cancel") { reset(id); return say(id, "Bekor qilindi. Havola kiriting."); }
-      if (d == "save") return s.pending ? say(id, "Hali tayyorlanmoqda, kuting...") : save(id, s);
+      if (d == "check_drafts") {
+        if (s.pending) return say(id, "Hali tayyorlanmoqda, kuting...");
+        const pulled = await pullWorkerDrafts(id, s);
+        if (!pulled.length && !s.files.some(f => f.out && f.out.length)) {
+          return say(id, "⏳ Hali tayyor draft topilmadi. GitHub Actions tugashini kuting va qayta bosing.", DRAFTKB);
+        }
+        return status(id, s);
+      }
+      if (d == "save") {
+        if (s.pending) return say(id, "Hali tayyorlanmoqda, kuting...");
+        if (!s.files.some(f => f.out && f.out.length)) {
+          const pulled = await pullWorkerDrafts(id, s);
+          if (!pulled.length) return say(id, "⏳ Hali tayyor draft topilmadi. GitHub Actions tugashini kuting.", DRAFTKB);
+          return status(id, s);
+        }
+        return save(id, s);
+      }
       if (d == "multi") {
         s.multi = true;
         s.step = "num";
