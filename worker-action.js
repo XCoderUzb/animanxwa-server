@@ -1,4 +1,4 @@
-// worker-action.js — GitHub Actions (7 GB RAM): WebP bo'laklash + Gemini/OpenRouter/Groq JSON fallback
+// worker-action.js — GitHub Actions (7 GB RAM): Mukammal Upload (R2 + MongoDB + Full Info) & Translate
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -7,10 +7,13 @@ const sharp = require("sharp");
 const { MongoClient } = require("mongodb");
 const { PDFDocument } = require("pdf-lib");
 
+sharp.cache(false);
+sharp.concurrency(2);
+
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const MONGO_URI = process.env.MONGO_URI;
 const DB_NAME = process.env.MONGO_DB_NAME || "";
-const TASK_TYPE = process.env.TASK_TYPE || "translate";
+const TASK_TYPE = (process.env.TASK_TYPE || "upload").toLowerCase();
 const CHAT_ID = process.env.CHAT_ID;
 const FILE_URL = process.env.FILE_URL;
 const FILE_NAME = process.env.FILE_NAME || "chapter.pdf";
@@ -18,12 +21,24 @@ const MANGA_ID = process.env.MANGA_ID || "";
 const CHAPTER_NUM = Number(process.env.CHAPTER_NUM || 0);
 const VIP_FLAG = process.env.VIP_FLAG === "1";
 
+// Ixtiyoriy R2 (S3 REST / AWS SDK bo'lmasa ham ishlaydigan yengil S3 signer)
+const R2_ACCOUNT_ID = process.env.R2_ACCOUNT_ID || "";
+const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID || "";
+const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY || "";
+const R2_BUCKET = process.env.R2_BUCKET || "";
+const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || "").replace(/\/+$/, "");
+
 if (!BOT_TOKEN || !MONGO_URI || !CHAT_ID || !FILE_URL) {
   console.error("Kerakli env o'zgaruvchilari yetishmayapti!");
   process.exit(1);
 }
 
 const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
+const MAXW = Number(process.env.MAXW || 1600);
+const CUT = Number(process.env.CUT || 1500);
+const MAX_SLICE_H = Number(process.env.MAX_SLICE_H || 3200);
+const WEBP_Q = Math.min(100, Math.max(75, Number(process.env.WEBP_Q || 88)));
+const MAX_WEBP_BYTES = 1.8 * 1024 * 1024;
 
 const BLOCKED_GEMINI_MODELS = new Set([
   "gemini-2.0-flash",
@@ -47,18 +62,413 @@ Return ONLY a valid JSON array:
 [{"uzbek":"natural Uzbek text","box_2d":[ymin,xmin,ymax,xmax]}]
 Coordinates ymin,xmin,ymax,xmax must be integers in range 0..1000. Keep SFX unchanged.`;
 
-async function tgSay(text) {
+function fmtDur(sec) {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m > 0 ? `${m}m ${r}s` : `${r}s`;
+}
+
+function fmtMb(bytes) {
+  return `${(Number(bytes || 0) / 1048576).toFixed(2)} MB`;
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+}
+
+function escapeXml(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+async function tgCall(method, body) {
+  const res = await fetch(`${API}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  return res.json().catch(() => ({}));
+}
+
+async function createProgress(text, replyMarkup = null) {
+  const j = await tgCall("sendMessage", {
+    chat_id: CHAT_ID,
+    text,
+    parse_mode: "HTML",
+    link_preview_options: { is_disabled: true },
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {})
+  });
+  return j?.result?.message_id || null;
+}
+
+async function updateProgress(messageId, text, replyMarkup = null) {
+  if (!messageId) return createProgress(text, replyMarkup);
+  const j = await tgCall("editMessageText", {
+    chat_id: CHAT_ID,
+    message_id: messageId,
+    text,
+    parse_mode: "HTML",
+    link_preview_options: { is_disabled: true },
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {})
+  });
+  return j?.ok ? messageId : messageId;
+}
+
+async function tgSay(text, replyMarkup = null) {
   try {
-    await fetch(`${API}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: CHAT_ID, text, parse_mode: "HTML" })
+    await tgCall("sendMessage", {
+      chat_id: CHAT_ID,
+      text,
+      parse_mode: "HTML",
+      link_preview_options: { is_disabled: true },
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {})
     });
   } catch (e) {
     console.error("tgSay:", e.message);
   }
 }
 
+// ---- Cloudflare R2 (AWS Signature V4) ----
+function hasR2() {
+  return Boolean(R2_ACCOUNT_ID && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY && R2_BUCKET);
+}
+
+function hmac(key, data, enc) {
+  return crypto.createHmac("sha256", key).update(data).digest(enc);
+}
+
+function sha256Hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+async function uploadToR2(key, buf, contentType = "image/webp") {
+  const region = "auto";
+  const service = "s3";
+  const host = `${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
+  const encodedKey = key.split("/").map(encodeURIComponent).join("/");
+  const url = `https://${host}/${R2_BUCKET}/${encodedKey}`;
+
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const dateStamp = amzDate.slice(0, 8);
+  const payloadHash = sha256Hex(buf);
+
+  const canonicalHeaders =
+    `content-type:${contentType}\n` +
+    `host:${host}\n` +
+    `x-amz-content-sha256:${payloadHash}\n` +
+    `x-amz-date:${amzDate}\n`;
+  const signedHeaders = "content-type;host;x-amz-content-sha256;x-amz-date";
+  const canonicalRequest = `PUT\n/${R2_BUCKET}/${encodedKey}\n\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
+  const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
+  const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${credentialScope}\n${sha256Hex(Buffer.from(canonicalRequest))}`;
+
+  const kDate = hmac(`AWS4${R2_SECRET_ACCESS_KEY}`, dateStamp);
+  const kRegion = hmac(kDate, region);
+  const kService = hmac(kRegion, service);
+  const kSigning = hmac(kService, "aws4_request");
+  const signature = hmac(kSigning, stringToSign, "hex");
+
+  const res = await fetch(url, {
+    method: "PUT",
+    headers: {
+      "Content-Type": contentType,
+      "x-amz-content-sha256": payloadHash,
+      "x-amz-date": amzDate,
+      Authorization: `AWS4-HMAC-SHA256 Credential=${R2_ACCESS_KEY_ID}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`
+    },
+    body: buf
+  });
+
+  if (!res.ok) {
+    const errTxt = await res.text().catch(() => "");
+    throw new Error(`R2 PUT ${res.status}: ${errTxt.slice(0, 140)}`);
+  }
+
+  return R2_PUBLIC_URL ? `${R2_PUBLIC_URL}/${encodedKey}` : url;
+}
+
+// ---- Rasm kesish (WebP 16383px himoyasi bilan) ----
+async function findSafeCutY(imgBuf, width, startY, endY) {
+  const hb = Math.min(200, endY - startY - 400);
+  if (hb <= 0) return endY;
+  try {
+    const { data, info } = await sharp(imgBuf, { limitInputPixels: false })
+      .extract({ left: 0, top: endY - hb, width, height: hb })
+      .flatten({ background: "#ffffff" })
+      .greyscale()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    for (let r = hb - 1; r >= 0; r--) {
+      let lo = 255;
+      let hi = 0;
+      for (let x = 0; x < width; x += 8) {
+        const v = data[(r * width + x) * info.channels];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      if (hi - lo < 8) return endY - hb + r + 1;
+    }
+  } catch {
+    return endY;
+  }
+  return endY;
+}
+
+async function slicePngToWebp(pngBuf, isManga) {
+  const meta = await sharp(pngBuf, { limitInputPixels: false }).metadata();
+  const sw = meta.orientation >= 5 ? meta.height : meta.width;
+  const sh = meta.orientation >= 5 ? meta.width : meta.height;
+  if (!sw || !sh) throw new Error("Sahifa o'lchami aniqlanmadi");
+
+  const tw = Math.min(sw, MAXW);
+  const th = Math.max(1, Math.round((sh * tw) / sw));
+
+  const resizedPng = await sharp(pngBuf, { limitInputPixels: false })
+    .rotate()
+    .resize({ width: tw, height: th, fit: "fill", kernel: "lanczos3" })
+    .png()
+    .toBuffer();
+
+  const stepH = isManga ? Math.min(MAX_SLICE_H, 12000) : Math.min(MAX_SLICE_H, CUT * 2);
+  const slices = [];
+  let y = 0;
+
+  while (y < th) {
+    let e = Math.min(th, y + stepH);
+    if (e < th) e = await findSafeCutY(resizedPng, tw, y, e);
+    const h = Math.max(1, e - y);
+
+    let outBuf = null;
+    for (const q of [WEBP_Q, WEBP_Q - 6, WEBP_Q - 12, 70]) {
+      const cand = await sharp(resizedPng, { limitInputPixels: false })
+        .extract({ left: 0, top: y, width: tw, height: h })
+        .webp({ quality: Math.max(50, q), effort: 4, smartSubsample: true })
+        .toBuffer();
+      outBuf = cand;
+      if (cand.length <= MAX_WEBP_BYTES) break;
+    }
+
+    slices.push({ buf: outBuf, w: tw, h, size: outBuf.length });
+    y = e;
+  }
+
+  return slices;
+}
+
+function getDb(client) {
+  return DB_NAME ? client.db(DB_NAME) : client.db();
+}
+
+// ---- MUKAMMAL YUKLASH (UPLOAD) ----
+async function runUpload(client) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-up-"));
+  const inPath = path.join(tmpDir, "source.bin");
+  const tStart = Date.now();
+  let msgId = null;
+
+  try {
+    const r2Enabled = hasR2();
+    msgId = await createProgress(
+      `📦 <b>Bob yuklash boshlandi</b> (7 GB RAM)\n` +
+        `• Fayl: <b>${esc(FILE_NAME)}</b>\n` +
+        `• Bob: <b>${CHAPTER_NUM || "?"}</b> · VIP: <b>${VIP_FLAG ? "Ha" : "Yo'q"}</b>\n` +
+        `• R2: <b>${r2Enabled ? "Ulangan ✅" : "Yo'q (faqat kesish)"}</b>\n` +
+        `• Holat: 0% tayyor`
+    );
+
+    // 1. Faylni yuklab olish
+    const tDl = Date.now();
+    const dlRes = await fetch(FILE_URL);
+    if (!dlRes.ok) throw new Error(`Faylni yuklab bo'lmadi: HTTP ${dlRes.status}`);
+    const srcBuf = Buffer.from(await dlRes.arrayBuffer());
+    fs.writeFileSync(inPath, srcBuf);
+    const dlSec = (Date.now() - tDl) / 1000;
+    const srcSize = srcBuf.length;
+
+    // 2. Manga ma'lumotini olish (agar MANGA_ID bor bo'lsa)
+    const db = getDb(client);
+    const M = db.collection("mangas");
+    const P = db.collection("pages");
+    let manga = null;
+    if (MANGA_ID) {
+      manga = await M.findOne({ _id: MANGA_ID }).catch(() => null);
+      if (!manga && /^\d+$/.test(MANGA_ID)) {
+        manga = await M.findOne({ _id: Number(MANGA_ID) }).catch(() => null);
+      }
+    }
+    const isManga = manga && String(manga.type).toLowerCase() === "manga";
+
+    // 3. PDF -> PNG -> WebP bo'laklar
+    const tCut = Date.now();
+    const { pdf: pdfToImgFn } = await import("pdf-to-img");
+    const doc = await pdfToImgFn(inPath, { scale: 1.45 });
+    const totalPages = doc.length || 0;
+
+    let pageCount = 0;
+    let totalSlicesBytes = 0;
+    const pagesMeta = []; // { key, u, w, h, size, buf }
+    let lastEdit = 0;
+
+    const isPdf = srcBuf.subarray(0, 5).toString("latin1") === "%PDF-";
+    const sources = isPdf ? doc : [srcBuf];
+
+    for await (const pngBuf of sources) {
+      pageCount++;
+      const slices = await slicePngToWebp(pngBuf, isManga);
+      for (const sl of slices) {
+        const idx = pagesMeta.length;
+        const key = `p/${Date.now().toString(36)}-${crypto.randomBytes(5).toString("hex")}-${idx}.webp`;
+        const localFile = path.join(tmpDir, `${idx}.webp`);
+        fs.writeFileSync(localFile, sl.buf);
+        totalSlicesBytes += sl.size;
+        pagesMeta.push({ key, u: "", w: sl.w, h: sl.h, size: sl.size, localFile });
+      }
+
+      if (Date.now() - lastEdit > 2500 || pageCount === totalPages) {
+        lastEdit = Date.now();
+        const elapsed = (Date.now() - tStart) / 1000;
+        const pct = totalPages ? Math.min(80, Math.round((pageCount / totalPages) * 80)) : 0;
+        const eta = totalPages ? Math.max(0, (totalPages - pageCount) * (elapsed / pageCount)) : 0;
+        msgId = await updateProgress(
+          msgId,
+          `📦 <b>Bob kesilmoqda</b> (${esc(FILE_NAME)})\n` +
+            `• Sahifalar: <b>${pageCount}/${totalPages || "?"}</b> · Bo'laklar: <b>${pagesMeta.length}</b> (${fmtMb(totalSlicesBytes)})\n` +
+            `• Holat: <b>${pct}% tayyor</b> · Qoldi: ~<code>${totalPages ? fmtDur(eta) : "?"}</code>`
+        );
+      }
+    }
+    const cutSec = (Date.now() - tCut) / 1000;
+
+    // 4. R2 ga parallel yuklash (4 worker)
+    const tR2 = Date.now();
+    let r2Uploaded = 0;
+    let r2Err = "";
+
+    if (r2Enabled && pagesMeta.length) {
+      let cursor = 0;
+      const concurrency = 4;
+      const r2Worker = async () => {
+        while (cursor < pagesMeta.length) {
+          const i = cursor++;
+          const item = pagesMeta[i];
+          const buf = fs.readFileSync(item.localFile);
+          let url = "";
+          let lastE = null;
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+              url = await uploadToR2(item.key, buf, "image/webp");
+              break;
+            } catch (e) {
+              lastE = e;
+              await new Promise(r => setTimeout(r, 400 * attempt));
+            }
+          }
+          if (url) {
+            item.u = url;
+            r2Uploaded++;
+          } else {
+            r2Err = lastE ? lastE.message : "R2 xato";
+            throw lastE;
+          }
+          if (i % 5 === 0 || i === pagesMeta.length - 1) {
+            const pct = 80 + Math.round((r2Uploaded / pagesMeta.length) * 18);
+            msgId = await updateProgress(
+              msgId,
+              `☁️ <b>R2 ga yuklanmoqda</b> (${esc(FILE_NAME)})\n` +
+                `• Bo'laklar: <b>${r2Uploaded}/${pagesMeta.length}</b>\n` +
+                `• Holat: <b>${pct}% tayyor</b>`
+            );
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, r2Worker));
+    }
+    const r2Sec = (Date.now() - tR2) / 1000;
+
+    // 5. MongoDB ga yozish
+    let dbSaved = false;
+    let chapterId = null;
+    if (manga && CHAPTER_NUM > 0 && r2Enabled && r2Uploaded === pagesMeta.length && pagesMeta.length > 0) {
+      const exists = (manga.chapters || []).some(c => Number(c.num) === CHAPTER_NUM);
+      if (!exists) {
+        chapterId = Date.now();
+        await P.insertOne({
+          _id: chapterId,
+          mid: manga._id,
+          pages: pagesMeta.map(x => ({ u: x.u, w: x.w, h: x.h }))
+        });
+        await M.updateOne(
+          { _id: manga._id },
+          {
+            $push: {
+              chapters: {
+                id: chapterId,
+                num: CHAPTER_NUM,
+                vol: 0,
+                season: 0,
+                title: "",
+                vip: VIP_FLAG ? 1 : 0,
+                at: chapterId
+              }
+            }
+          }
+        );
+        dbSaved = true;
+      }
+    }
+
+    await db.collection("worker_uploads").insertOne({
+      chatId: String(CHAT_ID),
+      mangaId: manga ? manga._id : MANGA_ID,
+      chapterNum: CHAPTER_NUM,
+      vip: VIP_FLAG ? 1 : 0,
+      fileName: FILE_NAME,
+      pages: pageCount,
+      slices: pagesMeta.length,
+      r2Uploaded,
+      dbSaved,
+      chapterId,
+      totalBytes: totalSlicesBytes,
+      status: dbSaved ? "published_to_r2_and_db" : r2Uploaded === pagesMeta.length ? "uploaded_to_r2" : "sliced_only",
+      at: Date.now()
+    });
+
+    const totalSec = (Date.now() - tStart) / 1000;
+    const avgSpeed = totalSec > 0 ? (pageCount / (totalSec / 60)).toFixed(1) : "0";
+    const statusLabel = dbSaved
+      ? "✅ Saytga saqlandi (R2 + MongoDB)"
+      : r2Uploaded === pagesMeta.length && r2Enabled
+        ? "☁️ R2 ga yuklandi"
+        : "📦 Faqat kesildi (R2 env sozlanmagan)";
+
+    const fullInfo =
+      `✅ <b>FULL INFO — ${CHAPTER_NUM || "?"}-bob yuklandi (100% tayyor)</b>\n` +
+      `• Manga: <b>${esc(manga ? manga.title : MANGA_ID || "Noma'lum")}</b>\n` +
+      `• Fayl: <b>${esc(FILE_NAME)}</b> (${fmtMb(srcSize)})\n` +
+      `• Sahifalar: <b>${pageCount}/${totalPages || pageCount}</b> (<b>100% tayyor</b>)\n` +
+      `• Bo'laklar: <b>${pagesMeta.length} ta WebP</b> (${fmtMb(totalSlicesBytes)})\n` +
+      `• R2 yuklash: <b>${r2Uploaded}/${pagesMeta.length}</b>${r2Err ? ` (⚠️ ${esc(r2Err)})` : ""}\n` +
+      `• Holat: <b>${statusLabel}</b>${chapterId ? ` · ID: <code>${chapterId}</code>` : ""}\n` +
+      `• Jami vaqt: <code>${fmtDur(totalSec)}</code> (~${avgSpeed} sahifa/daq)\n` +
+      `• Bosqichlar: Yuklash <code>${fmtDur(dlSec)}</code> · Kesish <code>${fmtDur(cutSec)}</code> · R2 <code>${fmtDur(r2Sec)}</code>`;
+
+    msgId = await updateProgress(msgId, fullInfo);
+  } catch (err) {
+    await tgSay(`❌ <b>Upload worker xatosi</b> (${esc(FILE_NAME)}): <code>${esc(err.message)}</code>`);
+    process.exitCode = 1;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ---- TARJIMA (TRANSLATE) ----
 function normalizeBlocks(raw) {
   const cleaned = String(raw || "").replace(/```json/gi, "").replace(/```/g, "").trim();
   const s = cleaned.indexOf("[");
@@ -72,334 +482,191 @@ function normalizeBlocks(raw) {
       arr = [];
     }
   }
-  if (!arr.length) {
-    try {
-      const obj = JSON.parse(cleaned);
-      if (Array.isArray(obj?.blocks)) arr = obj.blocks;
-      else if (Array.isArray(obj?.results)) arr = obj.results;
-      else if (Array.isArray(obj?.items)) arr = obj.items;
-    } catch {
-      arr = [];
-    }
-  }
   return arr
     .map(item => {
       if (!item || typeof item !== "object") return null;
-      const uzbek = String(item.uzbek || item.text || item.translation || "").trim();
-      const box = Array.isArray(item.box_2d) && item.box_2d.length === 4 ? item.box_2d : [50, 50, 150, 950];
-      return uzbek ? { uzbek, box_2d: box.map(n => Math.max(0, Math.min(1000, Number(n) || 0))) } : null;
+      const uzbek = String(item.uzbek || item.text || "").trim();
+      const box = Array.isArray(item.box_2d) && item.box_2d.length === 4 ? item.box_2d : null;
+      if (!uzbek || !box) return null;
+      return { uzbek, box_2d: box.map(n => Math.max(0, Math.min(1000, Number(n) || 0))) };
     })
     .filter(Boolean);
 }
 
-async function listAvailableGeminiModels(baseEndpoint, apiKey) {
-  try {
-    const url = `${baseEndpoint}/v1beta/models?key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(url);
-    if (!res.ok) return [];
-    const data = await res.json().catch(() => ({}));
-    return (data.models || [])
-      .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
-      .map(m => String(m.name || "").replace(/^models\//i, ""))
-      .filter(name => name && /gemini/i.test(name) && !/embedding|imagen|veo|tts|live/i.test(name) && !BLOCKED_GEMINI_MODELS.has(name));
-  } catch {
-    return [];
+function wrapText(text, maxCharsPerLine) {
+  const words = String(text || "").trim().split(/\s+/).filter(Boolean);
+  const lines = [];
+  let cur = "";
+  for (const w of words) {
+    const token = w.length > 18 && /^(.)\1{8,}$/i.test(w) ? w.slice(0, 8) + "..." : w;
+    const next = cur ? `${cur} ${token}` : token;
+    if (next.length <= maxCharsPerLine) cur = next;
+    else {
+      if (cur) lines.push(cur);
+      cur = token.length > maxCharsPerLine ? token.slice(0, maxCharsPerLine) : token;
+    }
   }
+  if (cur) lines.push(cur);
+  return lines.slice(0, 5);
 }
 
 async function resolveActiveApi(client) {
-  const candidates = [];
-  if (DB_NAME) candidates.push(client.db(DB_NAME));
-  const defDb = client.db();
-  candidates.push(defDb);
-  if (defDb.databaseName !== "animanxwa") candidates.push(client.db("animanxwa"));
-
-  for (const db of candidates) {
-    const apiCol = db.collection("tarjima_apilar");
-    const settingsCol = db.collection("tarjima_sozlamalari");
-    const apis = await apiCol.find({}).sort({ createdAt: 1 }).toArray();
-    if (!apis.length) continue;
-
-    const settings = (await settingsCol.findOne({ _id: "main" })) || {};
-    const activeApi =
-      apis.find(a => String(a._id) === String(settings.activeApiId)) ||
-      apis.find(a => a.active === true) ||
-      apis[0];
-
-    if (activeApi) return { db, activeApi, settings };
-  }
-  return null;
-}
-
-async function callGeminiOnce(url, systemPrompt, base64, forceJson) {
-  const body = {
-    systemInstruction: { parts: [{ text: systemPrompt }] },
-    contents: [
-      {
-        role: "user",
-        parts: [
-          { text: "Translate all visible text on this page and return ONLY a JSON array [{\"uzbek\":\"...\",\"box_2d\":[ymin,xmin,ymax,xmax]}]." },
-          { inlineData: { mimeType: "image/jpeg", data: base64 } }
-        ]
-      }
-    ],
-    generationConfig: {
-      temperature: 0.2,
-      ...(forceJson ? { responseMimeType: "application/json" } : {})
-    }
-  };
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body)
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error?.message || `Gemini HTTP ${res.status}`);
-  }
-  return data.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("") || "";
+  const db = getDb(client);
+  const apiCol = db.collection("tarjima_apilar");
+  const settingsCol = db.collection("tarjima_sozlamalari");
+  const apis = await apiCol.find({}).sort({ createdAt: 1 }).toArray();
+  if (!apis.length) return null;
+  const settings = (await settingsCol.findOne({ _id: "main" })) || {};
+  const activeApi = apis.find(a => String(a._id) === String(settings.activeApiId)) || apis[0];
+  return { db, activeApi, settings };
 }
 
 async function translatePageWithProvider(api, jpegBuf) {
-  const provider = String(api.provider || "custom").toLowerCase();
+  const provider = String(api.provider || "gemini").toLowerCase();
   const base64 = jpegBuf.toString("base64");
+  if (provider !== "gemini") throw new Error(`Hozircha faqat gemini translate yoqilgan (${provider})`);
 
-  if (provider === "gemini") {
-    const rawModel = String(api.model || "").replace(/^models\//i, "").trim();
-    const baseEndpoint = (api.endpoint || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
-    const discovered = await listAvailableGeminiModels(baseEndpoint, api.key);
+  const rawModel = String(api.model || "").replace(/^models\//i, "").trim();
+  const models = [
+    rawModel && !BLOCKED_GEMINI_MODELS.has(rawModel) ? rawModel : "",
+    ...GEMINI_FALLBACK_MODELS
+  ].filter((v, i, a) => v && a.indexOf(v) === i);
 
-    const models = [
-      rawModel && !BLOCKED_GEMINI_MODELS.has(rawModel) ? rawModel : "",
-      ...GEMINI_FALLBACK_MODELS,
-      ...discovered
-    ].filter((v, i, a) => v && a.indexOf(v) === i);
+  const baseEndpoint = (api.endpoint || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
+  let lastErr = null;
 
-    let lastErr = null;
-    for (const model of models) {
-      const url = baseEndpoint.includes(":generateContent")
-        ? `${baseEndpoint}?key=${encodeURIComponent(api.key)}`
-        : `${baseEndpoint}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(api.key)}`;
-
-      try {
-        let rawText = await callGeminiOnce(url, TRANSLATOR_SYSTEM_PROMPT, base64, true);
-        let blocks = normalizeBlocks(rawText);
-        if (!blocks.length) {
-          rawText = await callGeminiOnce(url, TRANSLATOR_SYSTEM_PROMPT, base64, false);
-          blocks = normalizeBlocks(rawText);
-        }
-        if (blocks.length) return { blocks, usedModel: model };
-        lastErr = new Error(`${model}: bo'sh JSON qaytdi`);
-      } catch (e) {
-        lastErr = new Error(`${model}: ${e.message}`);
-      }
+  for (const model of models) {
+    const url = `${baseEndpoint}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(api.key)}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: TRANSLATOR_SYSTEM_PROMPT }] },
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: "Translate visible text and return JSON array." },
+              { inlineData: { mimeType: "image/jpeg", data: base64 } }
+            ]
+          }
+        ],
+        generationConfig: { temperature: 0.2, responseMimeType: "application/json" }
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      const txt = data.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("") || "[]";
+      return { blocks: normalizeBlocks(txt), usedModel: model };
     }
-    throw lastErr || new Error("Gemini xatosi");
+    lastErr = new Error(`${model}: ${data.error?.message || res.status}`);
   }
-
-  if (provider === "openrouter" || provider === "groq") {
-    const defaultUrl =
-      provider === "openrouter"
-        ? "https://openrouter.ai/api/v1/chat/completions"
-        : "https://api.groq.com/openai/v1/chat/completions";
-    const url = api.endpoint && api.endpoint.startsWith("http") ? api.endpoint : defaultUrl;
-    const models =
-      provider === "openrouter"
-        ? [api.model, "qwen/qwen2.5-vl-72b-instruct:free", "google/gemini-3.8-flash"].filter(Boolean)
-        : [api.model, "meta-llama/llama-4-scout-17b-16e-instruct"].filter(Boolean);
-
-    const headers = {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${api.key}`
-    };
-    if (provider === "openrouter") {
-      headers["HTTP-Referer"] = "https://github.com/XCoderUzb/animanxwa-server";
-      headers["X-Title"] = "AniManxwa Translator";
-    }
-
-    let lastErr = null;
-    for (const model of [...new Set(models)]) {
-      const res = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model,
-          temperature: 0.2,
-          messages: [
-            { role: "system", content: TRANSLATOR_SYSTEM_PROMPT },
-            {
-              role: "user",
-              content: [
-                { type: "text", text: "Translate all visible text on this page and return ONLY the JSON array." },
-                { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } }
-              ]
-            }
-          ]
-        })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
-        const blocks = normalizeBlocks(data.choices?.[0]?.message?.content || "[]");
-        if (blocks.length) return { blocks, usedModel: model };
-        lastErr = new Error(`${model}: bo'sh JSON qaytdi`);
-      } else {
-        lastErr = new Error(data.error?.message || `${provider} HTTP ${res.status}`);
-      }
-    }
-    throw lastErr || new Error(`${provider} xatosi`);
-  }
-
-  throw new Error(`Noma'lum provayder: ${provider}`);
+  throw lastErr || new Error("Gemini xatosi");
 }
 
 async function renderTranslatedPage(jpegBuf, result) {
-  if (result && result.translatedImageBuf) return result.translatedImageBuf;
-  const blocks = result && Array.isArray(result.blocks) ? result.blocks : [];
+  const blocks = result?.blocks || [];
   if (!blocks.length) return jpegBuf;
-
-  const meta = await sharp(jpegBuf).metadata();
+  const meta = await sharp(jpegBuf, { limitInputPixels: false }).metadata();
   const w = meta.width || 1000;
   const h = meta.height || 1400;
-  const svgParts = blocks.map(b => {
+  const items = [];
+
+  blocks.forEach((b, idx) => {
     const [ymin, xmin, ymax, xmax] = b.box_2d;
-    const bx = Math.max(0, (xmin / 1000) * w);
-    const by = Math.max(0, (ymin / 1000) * h);
-    const bw = Math.max(40, ((xmax - xmin) / 1000) * w);
-    const bh = Math.max(30, ((ymax - ymin) / 1000) * h);
-    const safeText = String(b.uzbek).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").slice(0, 160);
-    const fsPx = Math.max(12, Math.min(26, Math.round(bh / 3)));
-    return (
-      `<rect x="${bx}" y="${by}" width="${bw}" height="${bh}" rx="10" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/>` +
-      `<text x="${bx + bw / 2}" y="${by + bh / 2}" dominant-baseline="middle" text-anchor="middle" ` +
-      `font-family="Arial, sans-serif" font-weight="bold" font-size="${fsPx}" fill="#000000">${safeText}</text>`
+    const bx = (xmin / 1000) * w;
+    const by = (ymin / 1000) * h;
+    const bw = Math.min(w - bx - 8, ((xmax - xmin) / 1000) * w);
+    const bh = Math.min(h - by - 8, ((ymax - ymin) / 1000) * h);
+    if (bw < 50 || bh < 28 || (bw * bh) / (w * h) > 0.35) return;
+
+    const fsPx = Math.max(12, Math.min(22, Math.round(Math.min(bw / 9, bh / 3.2))));
+    const lines = wrapText(b.uzbek, Math.max(6, Math.floor((bw - 16) / (fsPx * 0.58))));
+    if (!lines.length) return;
+    const lineH = Math.round(fsPx * 1.25);
+    const rectH = Math.max(bh, lines.length * lineH + 10);
+    const rectY = Math.max(4, Math.min(h - rectH - 4, by + (bh - rectH) / 2));
+    const rectX = Math.max(4, Math.min(w - bw - 4, bx));
+
+    const tspans = lines
+      .map((l, i) => `<tspan x="${rectX + bw / 2}" y="${rectY + 12 + i * lineH + fsPx * 0.8}">${escapeXml(l)}</tspan>`)
+      .join("");
+    items.push(
+      `<clipPath id="c${idx}"><rect x="${rectX}" y="${rectY}" width="${bw}" height="${rectH}" rx="10"/></clipPath>` +
+      `<g clip-path="url(#c${idx})">` +
+      `<rect x="${rectX}" y="${rectY}" width="${bw}" height="${rectH}" rx="10" fill="rgba(255,255,255,0.94)" stroke="#111827" stroke-width="1.2"/>` +
+      `<text text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-weight="700" font-size="${fsPx}" fill="#000">${tspans}</text>` +
+      `</g>`
     );
   });
 
-  const svg = Buffer.from(`<svg width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg">${svgParts.join("")}</svg>`);
-  return sharp(jpegBuf).composite([{ input: svg, top: 0, left: 0 }]).jpeg({ quality: 86 }).toBuffer();
+  if (!items.length) return jpegBuf;
+  const svg = Buffer.from(`<svg width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg">${items.join("")}</svg>`);
+  return sharp(jpegBuf, { limitInputPixels: false }).composite([{ input: svg, top: 0, left: 0 }]).jpeg({ quality: 88 }).toBuffer();
 }
 
 async function runTranslate(client) {
   const resolved = await resolveActiveApi(client);
-  if (!resolved) {
-    await tgSay("⚠️ MongoDB'da faol tarjima API topilmadi!");
-    return;
-  }
-
+  if (!resolved) return tgSay("⚠️ Faol tarjima API topilmadi.");
   const { activeApi } = resolved;
   const baseName = FILE_NAME.replace(/\.pdf$/i, "").trim();
   const outFileName = `Tr ${baseName}.pdf`;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-tr-"));
-  const inPdfPath = path.join(tmpDir, "input.pdf");
-  const outPdfPath = path.join(tmpDir, outFileName);
+  const tStart = Date.now();
+  let msgId = await createProgress(`🚀 <b>Tarjima boshlandi</b>: <b>${esc(baseName)}</b> · 0%`);
 
   try {
-    await tgSay(`🚀 <b>GitHub Actions (7 GB RAM)</b> tarjima boshladi!\nFayl: <b>${baseName}</b>\nAPI: <code>${activeApi.name} (${activeApi.provider})</code>`);
-
     const dlRes = await fetch(FILE_URL);
-    if (!dlRes.ok) throw new Error(`Faylni yuklab bo'lmadi: HTTP ${dlRes.status}`);
+    if (!dlRes.ok) throw new Error(`Yuklab bo'lmadi: HTTP ${dlRes.status}`);
+    const inPdfPath = path.join(tmpDir, "input.pdf");
     fs.writeFileSync(inPdfPath, Buffer.from(await dlRes.arrayBuffer()));
 
     const { pdf: pdfToImgFn } = await import("pdf-to-img");
     const outDoc = await PDFDocument.create();
     const doc = await pdfToImgFn(inPdfPath, { scale: 1.4 });
-    let pageIdx = 0;
-    let translatedPages = 0;
-    let usedModel = activeApi.model || "auto";
-    let lastErr = "";
+    const totalPages = doc.length || 0;
+    let pageIdx = 0, translatedPages = 0, usedModel = activeApi.model || "auto", lastEdit = 0;
 
     for await (const pngBuf of doc) {
       pageIdx++;
-      const jpegBuf = await sharp(pngBuf, { limitInputPixels: false })
-        .resize({ width: 1200, withoutEnlargement: true })
-        .jpeg({ quality: 82 })
-        .toBuffer();
-
-      let result = { blocks: [] };
+      const jpegBuf = await sharp(pngBuf, { limitInputPixels: false }).resize({ width: 1200, withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer();
+      let res = { blocks: [] };
       try {
-        result = await translatePageWithProvider(activeApi, jpegBuf);
-        if (result.usedModel) usedModel = result.usedModel;
-        if (Array.isArray(result.blocks) && result.blocks.length > 0) translatedPages++;
+        res = await translatePageWithProvider(activeApi, jpegBuf);
+        if (res.usedModel) usedModel = res.usedModel;
+        if (res.blocks.length) translatedPages++;
       } catch (e) {
-        lastErr = e.message;
-        console.error(`Sahifa ${pageIdx} xatosi:`, e.message);
+        console.error(`Sahifa ${pageIdx}:`, e.message);
       }
+      const outPageBuf = await renderTranslatedPage(jpegBuf, res);
+      const jpg = await outDoc.embedJpg(outPageBuf);
+      const p = outDoc.addPage([jpg.width, jpg.height]);
+      p.drawImage(jpg, { x: 0, y: 0, width: jpg.width, height: jpg.height });
 
-      const finalPageBuf = await renderTranslatedPage(jpegBuf, result);
-      const jpgImg = await outDoc.embedJpg(finalPageBuf);
-      const page = outDoc.addPage([jpgImg.width, jpgImg.height]);
-      page.drawImage(jpgImg, { x: 0, y: 0, width: jpgImg.width, height: jpgImg.height });
+      if (Date.now() - lastEdit > 2500 || pageIdx === totalPages) {
+        lastEdit = Date.now();
+        const elapsed = (Date.now() - tStart) / 1000;
+        const pct = totalPages ? Math.round((pageIdx / totalPages) * 100) : 0;
+        const eta = totalPages ? Math.max(0, (totalPages - pageIdx) * (elapsed / pageIdx)) : 0;
+        msgId = await updateProgress(
+          msgId,
+          `⚙️ <b>Tarjima</b> (${esc(baseName)})\n• Sahifalar: <b>${pageIdx}/${totalPages || "?"}</b> (${translatedPages} tarjima)\n• <b>${pct}% tayyor</b> · Qoldi: ~<code>${totalPages ? fmtDur(eta) : "?"}</code>`
+        );
+      }
     }
 
+    const outPdfPath = path.join(tmpDir, outFileName);
     fs.writeFileSync(outPdfPath, Buffer.from(await outDoc.save()));
     const form = new FormData();
     form.append("chat_id", String(CHAT_ID));
     form.append("caption", `Tayor\n${outFileName}`);
     form.append("document", new Blob([fs.readFileSync(outPdfPath)], { type: "application/pdf" }), outFileName);
+    await fetch(`${API}/sendDocument`, { method: "POST", body: form });
 
-    const sendRes = await fetch(`${API}/sendDocument`, { method: "POST", body: form });
-    if (!sendRes.ok) throw new Error(`sendDocument HTTP ${sendRes.status}`);
-
-    const summary =
-      translatedPages > 0
-        ? `✅ <b>7 GB RAM</b> da yakunlandi (${translatedPages}/${pageIdx} sahifa, model: <code>${usedModel}</code>)!`
-        : `⚠️ PDF yuborildi, lekin <b>${activeApi.provider}</b> JSON qaytarmadi${lastErr ? `: <code>${lastErr.slice(0, 160)}</code>` : "."}`;
-    await tgSay(summary);
+    const pctDone = pageIdx ? Math.round((translatedPages / pageIdx) * 100) : 0;
+    await tgSay(`✅ <b>Full Info — ${esc(baseName)}</b>\n• Tarjima: <b>${translatedPages}/${pageIdx}</b> (<b>${pctDone}% tayyor</b>)\n• Model: <code>${esc(usedModel)}</code> · Vaqt: <code>${fmtDur((Date.now() - tStart) / 1000)}</code>`);
   } catch (err) {
-    await tgSay(`❌ GitHub Actions xatosi (${FILE_NAME}): ${err.message}`);
-    process.exitCode = 1;
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
-
-async function runUpload(client) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-up-"));
-  const inPath = path.join(tmpDir, "source.bin");
-  try {
-    await tgSay(`📦 <b>GitHub Actions (7 GB RAM)</b> bobni kesmoqda: <b>${FILE_NAME}</b> (${CHAPTER_NUM}-bob, VIP=${VIP_FLAG ? 1 : 0})`);
-    const dlRes = await fetch(FILE_URL);
-    if (!dlRes.ok) throw new Error(`Yuklab bo'lmadi: HTTP ${dlRes.status}`);
-    fs.writeFileSync(inPath, Buffer.from(await dlRes.arrayBuffer()));
-
-    const { pdf: pdfToImgFn } = await import("pdf-to-img");
-    let sliceCount = 0;
-    const maxSliceHeight = 3200;
-    const doc = await pdfToImgFn(inPath, { scale: 1.4 });
-
-    for await (const pngBuf of doc) {
-      const baseImg = sharp(pngBuf, { limitInputPixels: false }).resize({ width: 1200, withoutEnlargement: true });
-      const buf = await baseImg.png().toBuffer();
-      const meta = await sharp(buf, { limitInputPixels: false }).metadata();
-      const w = meta.width || 1200;
-      const h = meta.height || 1600;
-
-      for (let top = 0; top < h; top += maxSliceHeight) {
-        const extractH = Math.min(maxSliceHeight, h - top);
-        const webpBuf = await sharp(buf, { limitInputPixels: false })
-          .extract({ left: 0, top, width: w, height: extractH })
-          .webp({ quality: 88 })
-          .toBuffer();
-        const outFile = path.join(tmpDir, `p-${sliceCount++}-${crypto.randomBytes(3).toString("hex")}.webp`);
-        fs.writeFileSync(outFile, webpBuf);
-      }
-    }
-
-    const db = DB_NAME ? client.db(DB_NAME) : client.db();
-    await db.collection("worker_uploads").insertOne({
-      chatId: String(CHAT_ID),
-      mangaId: MANGA_ID,
-      chapterNum: CHAPTER_NUM,
-      vip: VIP_FLAG ? 1 : 0,
-      fileName: FILE_NAME,
-      slices: sliceCount,
-      status: "sliced_in_actions",
-      at: Date.now()
-    });
-
-    await tgSay(`✅ <b>${sliceCount} ta WebP bo'lak</b> 7 GB RAM da tayyorlandi (manga: <code>${MANGA_ID || "-"}</code>, ${CHAPTER_NUM}-bob).`);
-  } catch (err) {
-    await tgSay(`❌ Upload worker xatosi: ${err.message}`);
+    await tgSay(`❌ Tarjima xatosi: <code>${esc(err.message)}</code>`);
     process.exitCode = 1;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -410,8 +677,8 @@ async function runUpload(client) {
   const client = new MongoClient(MONGO_URI);
   await client.connect();
   try {
-    if (TASK_TYPE === "upload") await runUpload(client);
-    else await runTranslate(client);
+    if (TASK_TYPE === "translate") await runTranslate(client);
+    else await runUpload(client);
   } finally {
     await client.close();
   }
