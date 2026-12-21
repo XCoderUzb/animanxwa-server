@@ -54,8 +54,14 @@ jobs:
       - name: Vazifani bajarish (7 GB RAM)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          MONGO_URI: ${{ secrets.MONGO_URI }}
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
           MONGO_DB_NAME: ${{ secrets.MONGO_DB_NAME }}
+          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+          S3_KEY: ${{ secrets.S3_KEY }}
+          S3_SECRET: ${{ secrets.S3_SECRET }}
+          CDN_URL: ${{ secrets.CDN_URL }}
+          SITE_URL: ${{ secrets.SITE_URL }}
           TASK_TYPE: ${{ inputs.task_type }}
           CHAT_ID: ${{ inputs.chat_id }}
           FILE_URL: ${{ inputs.file_url }}
