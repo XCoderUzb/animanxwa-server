@@ -126,6 +126,25 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       throw Error("Drive'dan yuklab bo'lmadi");
     } finally { clearInterval(iv); }
   }
+  // PDF ni sahifama-sahifa chizadi. pdf-to-img sahifa xotirasini bo'shatmaydi, shuning uchun RAM ko'payib ketadi; bu yerda har sahifadan keyin hammasi darhol tozalanadi
+  async function renderPdf(pf, sc, onPage) {
+    const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs"), Canvas = require("canvas"), dir = path.dirname(require.resolve("pdfjs-dist/package.json"));
+    const cf = {
+      create: (w, h) => { const canvas = Canvas.createCanvas(w, h); return { canvas, context: canvas.getContext("2d", { alpha: false }) }; },
+      reset: (c, w, h) => { c.canvas.width = w; c.canvas.height = h; },
+      destroy: c => { c.canvas.width = 0; c.canvas.height = 0; c.canvas = null; c.context = null; }
+    };
+    const doc = await pdfjs.getDocument({ url: pf, disableAutoFetch: true, standardFontDataUrl: path.join(dir, "standard_fonts") + path.sep, cMapUrl: path.join(dir, "cmaps") + path.sep, cMapPacked: true, isEvalSupported: false, canvasFactory: cf }).promise;
+    try {
+      for (let n = 1; n <= doc.numPages; n++) {
+        const page = await doc.getPage(n), vp = page.getViewport({ scale: sc }), cc = cf.create(vp.width, vp.height);
+        let png; // canvas va sahifa xotirasi PNG tayyor bo'lishi bilanoq bo'shatiladi (kesish boshlanishidan oldin)
+        try { await page.render({ canvasContext: cc.context, viewport: vp }).promise; png = cc.canvas.toBuffer(); }
+        finally { page.cleanup(); cf.destroy(cc); }
+        await onPage(png, n, doc.numPages);
+      }
+    } finally { await doc.destroy(); }
+  }
   function estScale(file) { // PDF sahifa o'lchamiga qarab render masshtabi (juda uzun sahifalar uchun ham)
     const fd = fs.openSync(file, "r"), b = Buffer.alloc(4 << 20); let w = 0, h = 0, pos = 0, tail = "";
     try {
@@ -153,12 +172,11 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       await add(fs.readFileSync(file)); fs.rmSync(file, { force: true });
     } else {
       const pf = file + ".pdf"; fs.renameSync(file, pf);
-      const { pdf } = await import("pdf-to-img"); let sc = estScale(pf);
+      let sc = estScale(pf);
       for (let t = 0; ; t++) {
-        const doc = await pdf(pf, { scale: sc }); let pg = 0;
-        try { for await (const png of doc) { await add(png); pg++; note(f, `⚙️ «${nm}»: sahifa ${pg}/${doc.length || "?"} tayyorlandi (${f.out.length} bo'lak)`); } break; }
+        let pg = 0;
+        try { await renderPdf(pf, sc, async (png, n, total) => { await add(png); pg++; note(f, `⚙️ «${nm}»: sahifa ${n}/${total} tayyorlandi (${f.out.length} bo'lak)`); }); break; }
         catch (e) { if (t >= 4 || !/too big|invalid value|size/i.test(e.message)) throw e; f.out = []; sc = Math.max(0.2, sc * 0.7); note(f, `⚙️ «${nm}»: sahifalar katta, masshtab kichraytirilmoqda (${sc.toFixed(2)})...`, true); }
-        finally { if (doc.destroy) await doc.destroy(); }
       }
       fs.rmSync(pf, { force: true });
     }
