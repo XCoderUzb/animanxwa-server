@@ -10,6 +10,12 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const SITE = (process.env.SITE_URL || "").replace(/\/+$/, "");
   const SECRET = crypto.createHash("sha256").update("tg" + TOKEN).digest("hex").slice(0, 32);
   const API = "https://api.telegram.org/bot" + TOKEN, MAXW = +process.env.MAXW || 1600, WQ = Math.min(100, Math.max(80, +process.env.WEBP_Q || 93)), MAXB = 1.6e6, PDFPX = +process.env.PDF_MAXPX || 16e6, CUT = 1500, LIMIT = 20 * 1024 * 1024;
+  // ---- 2 GB gacha fayl: MTProto (GramJS). Kerak: TG_API_ID va TG_API_HASH (my.telegram.org) ----
+  const API_ID = +(process.env.TG_API_ID || process.env.API_ID || 0), API_HASH = process.env.TG_API_HASH || process.env.API_HASH || "", MT_ON = !!(API_ID && API_HASH);
+  const memCap = Math.min(os.totalmem(), (typeof process.constrainedMemory == "function" && process.constrainedMemory()) || Infinity);
+  // PDF ochilganda fayl to'liq RAM ga o'qiladi, shuning uchun katta fayl faqat RAM yetsa qabul qilinadi (MAXBIG_MB bilan o'zgartirsa bo'ladi)
+  const MAXBIG = Math.min(2 * 1024 ** 3, (+process.env.MAXBIG_MB || 0) * 1048576 || Math.max(LIMIT, (memCap - 350 * 1048576) / 2.2));
+  console.log(MT_ON ? `Katta fayllar (MTProto): yoqilgan, eng ko'pi ${Math.round(MAXBIG / 1048576)} MB` : "Katta fayllar: o'chiq (TG_API_ID va TG_API_HASH yo'q), 20 MB cheklovi");
   const SS = new Map();
 
   const tg = async (m, b) => {
@@ -81,6 +87,29 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (!r.ok) throw Error("faylni yuklab bo'lmadi");
     return Buffer.from(await r.arrayBuffer());
   }
+  let MT = null;
+  function mtClient() { // faqat birinchi katta fayl kelganda ulanadi (RAM tejash uchun); sessiya bazada saqlanadi
+    if (MT) return MT;
+    return MT = (async () => {
+      const { TelegramClient } = require("telegram"), { StringSession } = require("telegram/sessions");
+      const sd = C ? await C.findOne({ _id: "mtsession" }) : null;
+      const c = new TelegramClient(new StringSession((sd && sd.s) || ""), API_ID, API_HASH, { connectionRetries: 5 });
+      c.setLogLevel("error");
+      await c.start({ botAuthToken: TOKEN });
+      if (C) await C.updateOne({ _id: "mtsession" }, { $set: { s: c.session.save() } }, { upsert: true });
+      return c;
+    })().catch(e => { MT = null; throw e; });
+  }
+  async function mtGet(f, dest) { // xabardagi faylni diskka oqim bilan yuklaydi (RAM ishlatmaydi)
+    const c = await mtClient(), [msg] = await c.getMessages(undefined, { ids: [Math.floor(f.mid)] });
+    if (!msg || !msg.media) throw Error("Telegram xabarni topib bo'lmadi (MTProto)");
+    const ws = fs.createWriteStream(dest), fin = new Promise((ok, no) => { ws.on("finish", ok); ws.on("error", no); });
+    const w = { write: ch => new Promise((ok, no) => ws.write(ch, e => e ? no(e) : ok())), close: () => ws.end() }; // yozilishini kutadi (RAM to'lmaydi)
+    try {
+      await c.downloadMedia(msg, { outputFile: w, progressCallback: (d, t) => { const got = +String(d), all = f.size || +String(t) || 0; note(f, `⬇️ «${esc(f.name)}»: ${(got / 1048576).toFixed(0)}${all ? " / " + (all / 1048576).toFixed(0) : ""} MB${all ? ` (${Math.min(100, Math.round(got * 100 / all))}%)` : ""}`); } });
+      ws.end(); await fin;
+    } catch (e) { ws.destroy(); fs.rmSync(dest, { force: true }); throw e; }
+  }
   const DRIVE = /drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?[^\s]*?id=)([\w-]{20,})/gi;
   async function driveGet(did, dest, f) { // Google Drive (Havolasi bor har kim) dan yuklab olish, 20 MB cheklovi yo'q
     let url = `https://drive.usercontent.google.com/download?id=${did}&export=download&confirm=t`;
@@ -116,7 +145,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const add = async png => { for (const x of await slices(png, cut)) { const p = path.join(s.dir, `${f.mid}-${f.out.length}.webp`); fs.writeFileSync(p, x.buf); f.out.push({ p, w: x.w, h: x.h, size: x.buf.length }); } };
     const file = path.join(s.dir, f.mid + ".src");
     note(f, `⬇️ «${nm}»: yuklab olinmoqda...`, true);
-    if (f.kind == "drive") await driveGet(f.did, file, f); else fs.writeFileSync(file, await dl(f.fid));
+    if (f.kind == "drive") await driveGet(f.did, file, f); else if (f.big) await mtGet(f, file); else fs.writeFileSync(file, await dl(f.fid));
     const fd = fs.openSync(file, "r"), hd = Buffer.alloc(5); fs.readSync(fd, hd, 0, 5, 0); fs.closeSync(fd);
     note(f, `✅ «${nm}»: yuklab olindi (${(fs.statSync(file).size / 1048576).toFixed(1)} MB). Ochilmoqda...`, true);
     if (hd.toString("latin1") != "%PDF-") {
@@ -144,8 +173,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (m.photo) { const p = m.photo[m.photo.length - 1]; fid = p.file_id; size = p.file_size || 0; name = "foto"; kind = "img"; }
     else { const d = m.document, mt = d.mime_type || ""; fid = d.file_id; size = d.file_size || 0; name = d.file_name || "fayl"; kind = /pdf/i.test(mt) || /\.pdf$/i.test(name) ? "pdf" : /^image\//.test(mt) || /\.(jpe?g|png|webp)$/i.test(name) ? "img" : ""; }
     if (!kind) return say(id, "Bu fayl turi qo'llab-quvvatlanmaydi. PDF, JPG, PNG yoki WEBP yuboring.");
-    if (size > LIMIT) return say(id, `«${esc(name)}» 20 MB dan katta. Telegram botlarga bundan katta faylni yuklab olishga ruxsat bermaydi. Faylni Google Drive'ga yuklab havolasini yuboring yoki bo'lib yuboring.`);
-    enqueue(id, s, { mid: m.message_id, fid, name, kind, size, out: null });
+    if (size > LIMIT && !MT_ON) return say(id, `«${esc(name)}» 20 MB dan katta. Katta fayl uchun serverda TG_API_ID va TG_API_HASH sozlanishi kerak. Hozircha faylni Google Drive'ga yuklab havolasini yuboring yoki bo'lib yuboring.`);
+    if (size > MAXBIG) return say(id, `«${esc(name)}» ${(size / 1048576).toFixed(0)} MB: bu server uchun juda katta (eng ko'pi ${Math.round(MAXBIG / 1048576)} MB, PDF ochilganda RAM yetmaydi). Faylni bo'lib yuboring yoki RAM ko'p serverdan foydalaning.`);
+    enqueue(id, s, { mid: m.message_id, fid, name, kind, size, out: null, big: size > LIMIT });
   }
   function enqueue(id, s, f) {
     f.chat = id; s.files.push(f); s.pending++; clearTimeout(s.t);
@@ -247,7 +277,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   function askFiles(id, s) {
     const n = s.num, tag = s.vip ? "🔒 Obuna" : "🆓 Bepul";
     if (s.multi) return say(id, `📚 <b>${esc(s.mg.title)}</b> — ko'p bob rejimi (${tag}): <b>${n}-bobdan</b> boshlanadi.\nEndi PDF fayllarni yuboring (yoki Drive havolalarini): har bir fayl alohida bob bo'ladi (1-fayl → ${n}-bob, 2-fayl → ${n + 1}-bob ...). Tugagach «Saqlash ✓» ni bosing.`);
-    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b> (${tag})\nEndi PDF yoki rasmlarni yuboring (bir nechta fayl mumkin, yuborilgan tartibda qo'shiladi).\nSifat saqlansin desangiz rasmlarni «Fayl» (document) sifatida yuboring. Telegram orqali bittasi 20 MB gacha; kattasi bo'lsa Google Drive havolasini yuboring («Havolasi bor har kim» ruxsati bilan).`);
+    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob</b> (${tag})\nEndi PDF yoki rasmlarni yuboring (bir nechta fayl mumkin, yuborilgan tartibda qo'shiladi).\nSifat saqlansin desangiz rasmlarni «Fayl» (document) sifatida yuboring. ${MT_ON ? `Bittasi ${Math.round(MAXBIG / 1048576)} MB gacha bo'lishi mumkin.` : "Telegram orqali bittasi 20 MB gacha; kattasi bo'lsa Google Drive havolasini yuboring («Havolasi bor har kim» ruxsati bilan)."}`);
   }
 
   // ================= OBUNA SOTIB OLISH: chek qabul qilish va admin tasdiqlashi =================
