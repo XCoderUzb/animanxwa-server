@@ -33,6 +33,15 @@ const verify = t => { try { const [b, s] = String(t).split("."); const e = crypt
   if (s.length !== e.length || !crypto.timingSafeEqual(Buffer.from(s), Buffer.from(e))) return null;
   const o = JSON.parse(Buffer.from(b, "base64url")); return o.exp > Date.now() ? o : null; } catch (e) { return null; } };
 const same = (a, b) => crypto.timingSafeEqual(crypto.createHash("sha256").update(String(a)).digest(), crypto.createHash("sha256").update(String(b)).digest());
+const admTr = lvl => async (q, r, n) => { // admin yoki faol tarjimon (akkaunt tokeni bilan)
+  const t = verify((q.headers.authorization || "").replace(/^Bearer /, "")); if (t && t.lvl >= lvl) return n();
+  const g = gsess(q); if (g && g.g) { const a = await G.findOne({ _id: g.g }); if (a && a.tr && a.tr.until > Date.now()) { q.tr = a; return n(); } }
+  r.status(401).json({ error: "Faqat admin yoki faol tarjimon" });
+};
+const ownTr = async (q, r, n) => { // tarjimon faqat o'z mangalarini o'zgartira oladi
+  if (q.tr) { const mg = await M.findOne({ _id: +q.params.id }, { projection: { owner: 1 } }); if (!mg || mg.owner !== q.tr._id) return r.status(403).json({ error: "Bu manga sizniki emas" }); }
+  n();
+};
 const adm = lvl => (q, r, n) => { const t = verify((q.headers.authorization || "").replace(/^Bearer /, "")); if (!t || !(t.lvl >= lvl)) return r.status(401).json({ error: "Ruxsat yo'q" }); n(); };
 const wrap = f => (q, r) => f(q, r).catch(e => { console.error(q.method, q.path, e); r.status(500).json({ error: "Server xatosi" + (q.headers.authorization ? ": " + String(e.message).slice(0, 160) : "") }); });
 const str = (v, n) => String(v == null ? "" : v).slice(0, n), num = v => Number.isFinite(+v) ? +v : 0;
@@ -56,12 +65,12 @@ const viewer = q => { const a = verify((q.headers.authorization || "").replace(/
 app.get("/", (q, r) => r.send("AniManxwa API ishlayapti"));
 
 // --- hamma uchun ---
-const mlist = async safe => { if (Date.now() - MCACHE.t >= 20000) { const l = (await M.find({}).sort({ _id: 1 }).toArray()).map(m => ({ id: m._id, ...m, _id: undefined })); MCACHE = { t: Date.now(), j: JSON.stringify(l), s: JSON.stringify(l.filter(m => !(m.age >= 18))) }; } return safe ? MCACHE.s : MCACHE.j; };
+const mlist = async safe => { if (Date.now() - MCACHE.t >= 20000) { const l = (await M.find({}).sort({ _id: 1 }).toArray()).map(m => ({ id: m._id, ...m, _id: undefined })); const ows = [...new Set(l.map(m => m.owner).filter(Boolean))], onm = new Map((ows.length ? await G.find({ _id: { $in: ows } }, { projection: { name: 1 } }).toArray() : []).map(a => [a._id, a.name])); l.forEach(m => { if (m.owner) { m.trn = onm.get(m.owner) || ""; delete m.owner; } }); MCACHE = { t: Date.now(), j: JSON.stringify(l), s: JSON.stringify(l.filter(m => !(m.age >= 18))) }; } return safe ? MCACHE.s : MCACHE.j; };
 app.get("/api/manga", wrap(async (q, r) => { r.set("Content-Type", "application/json; charset=utf-8").set("Cache-Control", "private, no-cache").set("Vary", "Authorization, X-Auth").send(await mlist(!(viewer(q) >= 18))); }));
 // ================= TANGA (valyuta) =================
 // har soatda 1 tanga (kuniga 24 gacha) yig'iladi, "Olish" bosilmasa soat 10:00 da yonadi; bir kun umuman kirilmasa bepul tangalar yonadi
 const FREE = 5; // akkauntsiz ham o'qiladigan dastlabki boblar soni
-const CFG0 = { start: 50, vip: 10, day: 100, ten: 1000, tr: 1000, share: 70, cap: 20, maxDay: 24, pushFrom: 8, pushTo: 23,
+const CFG0 = { start: 50, vip: 10, day: 100, ten: 1000, tr: 1000, share: 70, cap: 20, cap10: 20, overCap: 5, serverPush: 0, maxDay: 24, pushFrom: 8, pushTo: 23,
   tariffs: [{ id: "t7", name: "7 kunlik test", price: 5000, coins: 500 }, { id: "t30", name: "1 oylik", price: 10000, coins: 1500 }, { id: "t60", name: "2 oylik", price: 18000, coins: 2500 }, { id: "t90", name: "3 oylik", price: 27000, coins: 5000 }, { id: "t180", name: "6 oylik", price: 55000, coins: 10000 }, { id: "t365", name: "1 yillik", price: 100000, coins: 22000 }] };
 let CCACHE = { t: 0, v: CFG0 };
 const ccfg = async () => { if (Date.now() - CCACHE.t < 3e4) return CCACHE.v; const d = await C.findOne({ _id: "coin" }); CCACHE = { t: Date.now(), v: { ...CFG0, ...((d && d.v) || {}) } }; return CCACHE.v; };
@@ -78,9 +87,13 @@ async function wload(a, now = Date.now()) { // hamyonni yangilaydi (yonish, yang
 const wbal = w => w.f + w.p, wspend = (w, n) => { const f = Math.min(w.f, n); w.f -= f; w.p -= n - f; };
 const wsave = (a, w, extra) => G.updateOne({ _id: a._id }, { $set: { w, ...(extra || {}) } });
 const acct = async (q, r) => { const t = gsess(q); if (!t || !t.g) { r.status(401).json({ error: "Avval akkauntga kiring", need: "login" }); return null; } const a = await G.findOne({ _id: t.g }); if (!a) { r.status(401).json({ error: "Akkaunt topilmadi", need: "login" }); return null; } return a; };
-const winfo = (a, L) => ({ bal: wbal(L.w), f: L.w.f, p: L.w.p, avail: L.avail, left: L.left, burned: L.burned, sub: a.sub && a.sub.until > Date.now() ? { until: a.sub.until, cap: a.sub.cap || 0, used: (a.sub.d === L.c ? (a.sub.ids || []).length : 0) } : null, tr: a.tr && a.tr.until > Date.now() ? { until: a.tr.until } : null, cfg: { start: L.cfg.start, vip: L.cfg.vip, day: L.cfg.day, ten: L.cfg.ten, tr: L.cfg.tr, cap: L.cfg.cap, share: L.cfg.share, tariffs: L.cfg.tariffs } });
+const winfo = (a, L) => ({ aid: a._id, bal: wbal(L.w), f: L.w.f, p: L.w.p, avail: L.avail, left: L.left, burned: L.burned, sub: a.sub && a.sub.until > Date.now() ? { until: a.sub.until, cap: a.sub.cap || 0, used: (a.sub.d === L.c ? (a.sub.ids || []).length : 0) } : null, tr: a.tr && a.tr.until > Date.now() ? { until: a.tr.until, earn: (a.trs && a.trs.earn) || 0, unl: (a.trs && a.trs.unl) || 0 } : null, cfg: { start: L.cfg.start, vip: L.cfg.vip, day: L.cfg.day, ten: L.cfg.ten, tr: L.cfg.tr, cap: L.cfg.cap, cap10: L.cfg.cap10, overCap: L.cfg.overCap, share: L.cfg.share, maxDay: L.cfg.maxDay, tariffs: L.cfg.tariffs } });
 app.get("/api/coins", wrap(async (q, r) => { const a = await acct(q, r); if (!a) return; const L = await wload(a); await wsave(a, L.w); r.set("Cache-Control", "no-store").json(winfo(a, L)); }));
-app.get("/api/coin/cfg", wrap(async (q, r) => { const c = await ccfg(); r.json({ start: c.start, vip: c.vip, day: c.day, ten: c.ten, tr: c.tr, cap: c.cap, share: c.share, tariffs: c.tariffs }); }));
+app.get("/api/coin/cfg", wrap(async (q, r) => { const c = await ccfg(); r.json({ start: c.start, vip: c.vip, day: c.day, ten: c.ten, tr: c.tr, cap: c.cap, cap10: c.cap10, overCap: c.overCap, share: c.share, tariffs: c.tariffs }); }));
+app.get("/api/tr/mine", wrap(async (q, r) => { // tarjimonning o'z mangalari va daromadi
+  const a = await acct(q, r); if (!a) return; const l = await M.find({ owner: a._id }, { projection: { title: 1 } }).toArray();
+  r.set("Cache-Control", "no-store").json({ ids: l.map(m => m._id), aid: a._id, active: !!(a.tr && a.tr.until > Date.now()), earn: (a.trs && a.trs.earn) || 0, unl: (a.trs && a.trs.unl) || 0 });
+}));
 app.post("/api/coins/claim", wrap(async (q, r) => { const a = await acct(q, r); if (!a) return; const L = await wload(a), n = L.avail; L.w.f += n; L.w.cl += n; await wsave(a, L.w); r.json({ got: n, ...winfo(a, { ...L, avail: 0 }) }); }));
 app.post("/api/coins/buy", wrap(async (q, r) => { // tangaga obuna yoki tarjimonlik sotib olish
   const a = await acct(q, r); if (!a) return; const item = String((q.body || {}).item || ""), L = await wload(a), cfg = L.cfg, price = { day: cfg.day, ten: cfg.ten, tr: cfg.tr }[item];
@@ -88,13 +101,13 @@ app.post("/api/coins/buy", wrap(async (q, r) => { // tangaga obuna yoki tarjimon
   if (wbal(L.w) < price) return r.status(402).json({ error: "Tanga yetarli emas", need: "coins", cost: price, bal: wbal(L.w) });
   wspend(L.w, price); const now = Date.now(), set = {};
   if (item === "tr") { const base = Math.max(now, (a.tr && a.tr.until) || 0); set.tr = { until: base + 30 * DAY }; }
-  else { const sb = a.sub || {}, base = Math.max(now, sb.until || 0), keepFree = sb.until > now && !sb.cap; set.sub = { until: base + (item === "day" ? 1 : 10) * DAY, cap: item === "day" && !keepFree ? cfg.cap : 0, d: sb.d, ids: sb.ids || [] }; }
+  else { const sb = a.sub || {}, base = Math.max(now, sb.until || 0); const nc = item === "day" ? cfg.cap : cfg.cap10, cur = sb.until > now ? (sb.cap || 0) : null; set.sub = { until: base + (item === "day" ? 1 : 10) * DAY, cap: cur == null ? nc : (cur === 0 || nc === 0 ? 0 : Math.max(cur, nc)), d: sb.d, ids: sb.ids || [] }; }
   a.sub = set.sub || a.sub; a.tr = set.tr || a.tr; await wsave(a, L.w, set); r.json({ ok: 1, ...winfo(a, L) });
 }));
 app.get("/api/admin/coin", adm(1), wrap(async (q, r) => r.json(await ccfg())));
 app.put("/api/admin/coin", adm(1), wrap(async (q, r) => { // "Obuna tarifi": narxlar va tangalar paketlari
   const b = q.body || {}, c = b.cfg || {}, v = {}, n = x => Math.max(0, Math.min(1e7, Math.floor(+x) || 0));
-  for (const k of ["start", "vip", "day", "ten", "tr", "share", "cap", "maxDay", "pushFrom", "pushTo"]) if (c[k] !== undefined) v[k] = n(c[k]);
+  for (const k of ["start", "vip", "day", "ten", "tr", "share", "cap", "cap10", "overCap", "serverPush", "maxDay", "pushFrom", "pushTo"]) if (c[k] !== undefined) v[k] = n(c[k]);
   if (Array.isArray(b.tariffs)) v.tariffs = b.tariffs.slice(0, 20).map((t, i) => ({ id: str(t.id || "t" + i, 12).replace(/[^\w]/g, ""), name: str(t.name, 40), price: n(t.price), coins: n(t.coins) })).filter(t => t.name && t.coins > 0);
   const old = await C.findOne({ _id: "coin" }); await C.updateOne({ _id: "coin" }, { $set: { v: { ...((old && old.v) || {}), ...v } } }, { upsert: true }); CCACHE.t = 0; r.json(await ccfg());
 }));
@@ -112,15 +125,15 @@ app.get("/api/chapter/:m/:c", wrap(async (q, r) => {
       if (!devPrem) {
         if (!a) return r.status(403).json({ error: vip ? "Ushbu bob obunachilar uchun. Davom etish uchun akkauntga kiring" : "Bu bobni o'qish uchun akkaunt yarating yoki kiring", need: "login" });
         const L = await wload(a), cfg = L.cfg; let ok = false;
-        const sb = a.sub; // tangaga olingan obuna (kunlik tarifda 20 bob chegarasi)
-        if (sb && sb.until > now) { const ids2 = sb.d === L.c ? (sb.ids || []) : []; if (ids2.includes(key)) ok = true; else if (!sb.cap || ids2.length < sb.cap) { ids2.push(key); await G.updateOne({ _id: a._id }, { $set: { "sub.d": L.c, "sub.ids": ids2 } }); ok = true; } }
+        const sb = a.sub; let capHit = false; // tangaga olingan obuna: kunlik bob chegarasi bor
+        if (sb && sb.until > now) { const ids2 = sb.d === L.c ? (sb.ids || []) : []; if (ids2.includes(key)) ok = true; else if (!sb.cap || ids2.length < sb.cap) { ids2.push(key); await G.updateOne({ _id: a._id }, { $set: { "sub.d": L.c, "sub.ids": ids2 } }); ok = true; } else capHit = true; }
         if (!ok && a.unl && a.unl[key]) ok = true; // avval ochilgan bob
         if (!ok) {
-          const cost = vip ? cfg.vip : 1, bal = wbal(L.w);
-          if (vip && q.query.buy !== "1") return r.status(402).json({ error: "Bu bob obunachilar uchun: " + cost + " tanga evaziga ochishingiz mumkin", need: "coin", cost, bal, avail: L.avail });
+          const cost = vip ? (capHit ? cfg.overCap : cfg.vip) : 1, bal = wbal(L.w);
+          if (vip && q.query.buy !== "1") return r.status(402).json({ error: capHit ? "Kunlik obuna chegarasi tugadi. Bonus narx: " + cost + " tanga" : "Bu bob obunachilar uchun: " + cost + " tanga evaziga ochishingiz mumkin", need: "coin", cost, bal, avail: L.avail });
           if (bal < cost) return r.status(402).json({ error: "Tanga yetarli emas", need: "coins", cost, bal, avail: L.avail, left: L.left });
           wspend(L.w, cost); await wsave(a, L.w, { ["unl." + key]: now }); coins = { spent: cost, bal: wbal(L.w) };
-          if (vip && mg.owner && mg.owner !== a._id) await G.updateOne({ _id: mg.owner }, { $inc: { "w.p": Math.floor(cost * cfg.share / 100) } }); // tarjimonga ulushi (70%)
+          if (vip && mg.owner && mg.owner !== a._id) await G.updateOne({ _id: mg.owner }, { $inc: { "w.p": Math.floor(cost * cfg.share / 100), "trs.earn": Math.floor(cost * cfg.share / 100), "trs.unl": 1 } }); // tarjimonga ulushi (70%)
         } else { await wsave(a, L.w); }
       }
     }
@@ -360,7 +373,7 @@ app.post("/api/auth", wrap(async (q, r) => {
 }));
 
 // --- admin: manga va boblar ---
-app.post("/api/admin/manga", adm(1), wrap(async (q, r) => { const id = await nextId(), c = clean(q.body || {}); await M.insertOne({ _id: id, age: 0, ...c, reads: 0, chapters: [], at: Date.now() }); await learnGenres(c.genres, c.age || 0); r.json({ id }); }));
+app.post("/api/admin/manga", admTr(1), wrap(async (q, r) => { const id = await nextId(), c = clean(q.body || {}); await M.insertOne({ _id: id, age: 0, ...c, ...(q.tr ? { owner: q.tr._id } : {}), reads: 0, chapters: [], at: Date.now() }); await learnGenres(c.genres, c.age || 0); r.json({ id }); }));
 // janrlarni eslab qolish: yangi janr 18+ asarda paydo bo'lsa, faqat 18+ foydalanuvchilarga ko'rinadi
 const learnGenres = async (gs, age) => {
   const d = await C.findOne({ _id: "genres" }), l = (d && d.list) || [], by = new Map(l.map(x => [x.g.toLowerCase(), x])); let ch = false;
@@ -369,13 +382,13 @@ const learnGenres = async (gs, age) => {
   if (ch) await C.updateOne({ _id: "genres" }, { $set: { list: l } }, { upsert: true });
 };
 app.get("/api/genres", wrap(async (q, r) => { const d = await C.findOne({ _id: "genres" }), v = viewer(q); r.set("Cache-Control", "private, no-cache").json({ list: ((d && d.list) || []).filter(x => !(x.a >= 18) || v >= 18).map(x => x.g) }); }));
-app.put("/api/admin/manga/:id", adm(1), wrap(async (q, r) => { const c = clean(q.body || {}); await M.updateOne({ _id: +q.params.id }, { $set: c }); await learnGenres(c.genres, c.age === undefined ? (await M.findOne({ _id: +q.params.id }, { projection: { age: 1 } }) || {}).age : c.age); r.json({ ok: 1 }); }));
-app.delete("/api/admin/manga/:id", adm(1), wrap(async (q, r) => {
+app.put("/api/admin/manga/:id", admTr(1), ownTr, wrap(async (q, r) => { const c = clean(q.body || {}); await M.updateOne({ _id: +q.params.id }, { $set: c }); await learnGenres(c.genres, c.age === undefined ? (await M.findOne({ _id: +q.params.id }, { projection: { age: 1 } }) || {}).age : c.age); r.json({ ok: 1 }); }));
+app.delete("/api/admin/manga/:id", admTr(1), ownTr, wrap(async (q, r) => {
   const id = +q.params.id, mg = await M.findOne({ _id: id }, { projection: { cover: 1 } }), pgs = await P.find({ mid: id }).toArray(), rls = await RL.find({ mid: id }).toArray();
   await mediaDel([].concat(...pgs.map(x => x.pages || []), mg && mg.cover ? [mg.cover] : [], rls.map(x => x.src)));
   await M.deleteOne({ _id: id }); await P.deleteMany({ mid: id }); await N.deleteMany({ mid: id }); await RL.deleteMany({ mid: id }); await CM.deleteMany({ $or: [{ m: id }, { r: { $in: rls.map(x => x._id) } }] }); r.json({ ok: 1 });
 }));
-app.post("/api/admin/manga/:id/chapter", adm(1), wrap(async (q, r) => {
+app.post("/api/admin/manga/:id/chapter", admTr(1), ownTr, wrap(async (q, r) => {
   const b = q.body || {}, mid = +q.params.id, cid = Date.now();
   const pages = (Array.isArray(b.pages) ? b.pages : []).slice(0, 2000).map(p => ({ u: str(p.u || p, 500), w: num(p.w), h: num(p.h) }));
   if (!pages.length) return r.status(400).json({ error: "Sahifalar yo'q" });
@@ -386,7 +399,7 @@ app.post("/api/admin/manga/:id/chapter", adm(1), wrap(async (q, r) => {
 }));
 
 // --- bob tahrirlash/o'chirish, ko'rilgan, yoqtirish, reyting ---
-app.put("/api/admin/manga/:id/chapter/:cid", adm(1), wrap(async (q, r) => {
+app.put("/api/admin/manga/:id/chapter/:cid", admTr(1), ownTr, wrap(async (q, r) => {
   const mid = +q.params.id, cid = +q.params.cid, b = q.body || {}, set = {};
   if (b.num !== undefined) set["chapters.$.num"] = num(b.num);
   if (b.vol !== undefined) set["chapters.$.vol"] = num(b.vol);
@@ -401,7 +414,7 @@ app.put("/api/admin/manga/:id/chapter/:cid", adm(1), wrap(async (q, r) => {
   }
   r.json({ ok: 1 });
 }));
-app.delete("/api/admin/manga/:id/chapter/:cid", adm(1), wrap(async (q, r) => {
+app.delete("/api/admin/manga/:id/chapter/:cid", admTr(1), ownTr, wrap(async (q, r) => {
   const mid = +q.params.id, cid = +q.params.cid, mg = await M.findOne({ _id: mid }), ch = mg && (mg.chapters || []).find(c => c.id == cid);
   const pg0 = await P.findOne({ _id: cid }); if (pg0) await mediaDel(pg0.pages); await CM.deleteMany({ m: mid, c: cid });
   await M.updateOne({ _id: mid }, { $pull: { chapters: { id: cid } } }); await P.deleteOne({ _id: cid });
@@ -418,15 +431,15 @@ app.post("/api/rate/:id", wrap(async (q, r) => {
 }));
 
 // --- baza (Cloudinary): ko'rish 1-darajadan, qo'shish/o'chirish faqat 2-darajadan ---
-app.get("/api/admin/baza", adm(1), wrap(async (q, r) => r.json({ list: await bz(), r2: !!store })));
+app.get("/api/admin/baza", admTr(1), wrap(async (q, r) => r.json({ list: q.tr ? [] : await bz(), r2: !!store })));
 const EXT = { "image/webp": "webp", "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "video/mp4": "mp4", "video/webm": "webm" };
-app.post("/api/admin/sign", adm(1), wrap(async (q, r) => { // katta fayllar (reels, PDF) brauzer/ilovadan to'g'ridan-to'g'ri R2 ga yuklanadi, Render orqali o'tmaydi
+app.post("/api/admin/sign", admTr(1), wrap(async (q, r) => { // katta fayllar (reels, PDF) brauzer/ilovadan to'g'ridan-to'g'ri R2 ga yuklanadi, Render orqali o'tmaydi
   if (!store || !store.sign) return r.status(400).json({ error: "R2 ulanmagan" });
   const ct = String((q.body || {}).type || "").split(";")[0].trim(), ext = EXT[ct]; if (!ext) return r.status(400).json({ error: "Fayl turi qabul qilinmaydi: " + (ct || "noma'lum") });
   const key = "u/" + new Date().toISOString().slice(0, 7) + "/" + crypto.randomBytes(8).toString("hex") + "." + ext;
   r.json({ url: await store.sign(key, ct), pub: store.pub(key) });
 }));
-app.post("/api/admin/up", adm(1), express.raw({ type: () => true, limit: "40mb" }), wrap(async (q, r) => { // ilovadan yuklash: server R2 ga yozadi
+app.post("/api/admin/up", admTr(1), express.raw({ type: () => true, limit: "40mb" }), wrap(async (q, r) => { // ilovadan yuklash: server R2 ga yozadi
   if (!store) return r.status(400).json({ error: "R2 ulanmagan (Render o'zgaruvchilarini tekshiring)" });
   const ct = String(q.headers["content-type"] || "").split(";")[0].trim(), ext = EXT[ct];
   if (!ext || !Buffer.isBuffer(q.body) || !q.body.length) return r.status(400).json({ error: "Fayl turi qabul qilinmaydi: " + (ct || "noma'lum") });
@@ -621,7 +634,7 @@ MongoClient.connect(MONGODB_URI).then(async c => {
   setInterval(async () => { // har soat boshida (Toshkent vaqti) eslatma; soat 9:00 da "bir soatdan keyin yonadi" ogohlantirishi
     try {
       const t = new Date(Date.now() + TZ), h = t.getUTCHours(), mi = t.getUTCMinutes(), key = cycOf(Date.now()) + ":" + h; if (mi !== 0 || key === lastCoinPush) return; lastCoinPush = key;
-      const cfg = await ccfg(), list = await D.find({ token: { $exists: true, $ne: "" }, cn: { $ne: false } }).project({ token: 1 }).toArray();
+      const cfg = await ccfg(); if (!cfg.serverPush) return; const list = await D.find({ token: { $exists: true, $ne: "" }, cn: { $ne: false } }).project({ token: 1 }).toArray();
       if (h === 9) await push(list, { title: "⏳ Tangalaringiz 1 soatdan keyin yonadi!", body: "Soat 10:00 da yig'ilgan tangalar yo'qoladi. Hozir olib qo'ying 🪙", url: "animanxwa://coins" });
       else if (h >= cfg.pushFrom && h <= cfg.pushTo) await push(list, { title: "🪙 Yangi tanga tayyor!", body: "Tangani olib, yangi bob o'qing", url: "animanxwa://coins" });
     } catch (e) { console.error("tanga eslatmasi:", e.message); }
