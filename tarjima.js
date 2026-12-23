@@ -158,13 +158,14 @@ module.exports = function (X) {
     else fs.writeFileSync(dest, await dl(f.fid));
   }
   async function runJob(id, job) {
-    const c = await cfg(), dir = fs.mkdtempSync(path.join(os.tmpdir(), "tr-")), R = RUN = { cancel: false }; let ctx = "None", pm = null, lt = 0, bad = 0;
+    const c = await cfg(), dir = fs.mkdtempSync(path.join(os.tmpdir(), "tr-")), R = RUN = { cancel: false }, jk = "trjob:" + id; let ctx = job.ctx || "None", pm = null, lt = 0, bad = 0;
+    const keep = (from) => C.updateOne({ _id: jk }, { $set: { files: job.files, from, ctx, at: Date.now() } }, { upsert: true }).catch(() => {}); // server qayta ishga tushsa davom etish uchun
     const upd = async (text, force) => { const t = Date.now(); if (!force && t - lt < 2500) return; lt = t; const kb = [[{ text: "⛔ To'xtatish", callback_data: "tr:stop" }]]; if (!pm) pm = (await tg("sendMessage", { chat_id: id, text, parse_mode: "HTML", reply_markup: { inline_keyboard: kb } }).catch(() => null)); else tg("editMessageText", { chat_id: id, message_id: pm.message_id, text, parse_mode: "HTML", reply_markup: { inline_keyboard: kb } }).catch(() => {}); };
     try {
       // fayllarni boblarga guruhlash: PDF = alohida bob, ketma-ket rasmlar = bitta bob
       const chs = []; for (const f of job.files) { if (f.kind == "img" && chs.length && chs[chs.length - 1].kind == "img") chs[chs.length - 1].items.push(f); else chs.push({ kind: f.kind, items: [f], name: f.name }); }
-      let stop = null;
-      for (let ci = 0; ci < chs.length && !stop && !R.cancel; ci++) {
+      let stop = null; await keep(job.from || 0);
+      for (let ci = job.from || 0; ci < chs.length && !stop && !R.cancel; ci++) {
         const ch = chs[ci], base = safeName(ch.name.replace(/\.[^.]+$/, "")) || "tarjima", out = new PdfOut(dir, 45 * 1048576), fails = []; let done = 0, tr = 0, total = 0;
         const head = () => `🌐 <b>${esc(ch.name)}</b> (${ci + 1}/${chs.length}-bob)`;
         const doPage = async (buf, mime, n) => {
@@ -201,13 +202,13 @@ module.exports = function (X) {
           }
           if (fails.length) await say(id, `⚠️ «${esc(ch.name)}»: ${fails.length} ta sahifa tarjima qilinmadi (asl holida qoldi): ${fails.slice(0, 40).join(", ")}${fails.length > 40 ? "..." : ""}`);
         } else if (!stop) await say(id, `❌ «${esc(ch.name)}»: hech bir sahifa tarjima qilinmadi.`);
-        pm = null;
+        pm = null; await keep(ci + 1);
       }
       if (R.cancel) await say(id, "⛔ Tarjima to'xtatildi.");
       else if (stop) await say(id, `⛔ Tarjima to'xtadi: ${esc(stop)}\nSozlamalarni tekshiring: /tarjima_sozlash`);
       else await say(id, "✅ Hamma fayllar tarjima qilindi.");
     } catch (e) { console.error("tarjima job:", e); await say(id, "❌ Tarjima jarayonida xato: " + esc(e.message)); }
-    finally { fs.rmSync(dir, { recursive: true, force: true }); RUN = null; ST.delete(id); }
+    finally { fs.rmSync(dir, { recursive: true, force: true }); RUN = null; ST.delete(id); if (!R.restarting) C.deleteOne({ _id: jk }).catch(() => {}); }
   }
 
   // ---------- menyular ----------
@@ -331,5 +332,12 @@ module.exports = function (X) {
     if (st.kind == "gl") { c.glossary = text.slice(0, 8000); await saveCfg(); ST.delete(id); await say(id, `✅ Lug'at saqlandi: ${glossJson(c.glossary).length} ta yozuv.`); await onCb(id, null, "gl"); return true; }
     return false;
   }
+  async function restoreJobs() {
+    for (const d of await C.find({ _id: { $regex: "^trjob:" } }).toArray()) {
+      const id = Number(d._id.slice(6)); if (RUN || ST.has(id)) continue;
+      ST.set(id, { kind: "run" }); say(id, "♻️ Server yangilandi. Tarjima to'xtagan joyidan davom ettiriladi (tugallanmagan bob boshidan qayta boshlanadi)."); runJob(id, { files: d.files, from: d.from || 0, ctx: d.ctx });
+    }
+  }
+  setTimeout(() => restoreJobs().catch(e => console.error("restoreJobs:", e.message)), +process.env.RESTORE_DELAY_MS || 25000);
   return { handle, _t: { PdfOut, analyze, roles, typeset, glossJson, torii, cfg } };
 };

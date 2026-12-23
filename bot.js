@@ -1,7 +1,7 @@
 // Telegram bot: manga boblarini yuklash. Webhook orqali, Render'dagi shu xizmatning ichida ishlaydi.
 const fs = require("fs"), os = require("os"), path = require("path"), crypto = require("crypto"), sharp = require("sharp");
 const { Readable } = require("stream"), { pipeline } = require("stream/promises");
-sharp.cache(false); sharp.concurrency(1);
+sharp.cache(false); sharp.concurrency(Math.max(1, +process.env.SHARP_THREADS || 1));
 
 module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const TOKEN = process.env.BOT_TOKEN;
@@ -9,7 +9,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const ADMINS = new Set([...(process.env.TG_ADMINS || "").split(","), "7797502113"].map(s => s.trim()).filter(Boolean));
   const SITE = (process.env.SITE_URL || "").replace(/\/+$/, "");
   const SECRET = crypto.createHash("sha256").update("tg" + TOKEN).digest("hex").slice(0, 32);
-  const API = "https://api.telegram.org/bot" + TOKEN, MAXW = +process.env.MAXW || 1600, WQ = Math.min(100, Math.max(80, +process.env.WEBP_Q || 93)), MAXB = 1.6e6, PDFPX = +process.env.PDF_MAXPX || 16e6, CUT = 1500, LIMIT = 20 * 1024 * 1024;
+  const API = "https://api.telegram.org/bot" + TOKEN, MAXW = +process.env.MAXW || 1600, WQ = Math.min(100, Math.max(80, +process.env.WEBP_Q || 93)), MAXB = (+process.env.MAXB_KB || 2400) * 1024, EFF = Math.min(6, Math.max(0, +process.env.WEBP_EFFORT || 4)), ENC_PAR = Math.max(1, +process.env.ENC_PAR || 1), UP_PAR = Math.max(1, +process.env.UP_PAR || 5), PDFPX = +process.env.PDF_MAXPX || 16e6, CUT = 1500, LIMIT = 20 * 1024 * 1024;
   // ---- 2 GB gacha fayl: MTProto (GramJS). Kerak: TG_API_ID va TG_API_HASH (my.telegram.org) ----
   const API_ID = +(process.env.TG_API_ID || process.env.API_ID || 0), API_HASH = process.env.TG_API_HASH || process.env.API_HASH || "", MT_ON = !!(API_ID && API_HASH);
   const memCap = Math.min(os.totalmem(), (typeof process.constrainedMemory == "function" && process.constrainedMemory()) || Infinity);
@@ -33,7 +33,12 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const fresh = () => ({ step: "link", files: [], errs: [], q: Promise.resolve(), pending: 0, busy: false, dir: null, mg: null, num: null, t: null });
   const sess = id => { let s = SS.get(id); if (!s) SS.set(id, s = fresh()); return s; };
   const wipe = s => { clearTimeout(s.t); if (s.dir) fs.rm(s.dir, { recursive: true, force: true }, () => {}); };
-  const reset = id => { const s = SS.get(id); if (s) wipe(s); SS.delete(id); };
+  const reset = id => { const s = SS.get(id); if (s) wipe(s); SS.delete(id); C.deleteOne({ _id: "sess:" + id }).catch(() => {}); };
+  // ---- server qayta ishga tushsa (deploy, xotira to'lishi) yarim qolgan ish bazadan tiklanadi ----
+  const persist = (id, s) => {
+    if (!s || s.step != "files" || !s.mg) return;
+    C.updateOne({ _id: "sess:" + id }, { $set: { mgId: s.mg._id, num: s.num, multi: !!s.multi, vip: !!s.vip, step: "files", wantSave: !!s.wantSave, at: Date.now(), files: s.files.map(f => ({ mid: f.mid, fid: f.fid, did: f.did, name: f.name, kind: f.kind, size: f.size, big: f.big, n: f.n, done: !!f.done })) } }, { upsert: true }).catch(e => console.error("persist:", e.message));
+  };
 
   // ---- jarayon haqida xabar berish, xatolarni ko'rsatish ----
   const mb = () => Math.round(process.memoryUsage().rss / 1048576);
@@ -68,18 +73,24 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
     return e;
   }
-  async function slices(src, cut) {
-    const meta = await sharp(src, { failOn: "none" }).metadata(), sw = meta.orientation >= 5 ? meta.height : meta.width, sh = meta.orientation >= 5 ? meta.width : meta.height;
+  const RAWPX = Math.min(40e6, Math.max(8e6, (memCap - 300 * 1048576) / 12)); // shu pikseldan kichik sahifa xotirada bir marta ochiladi (tez)
+  async function slices(src, cut) { // src: kodlangan rasm (Buffer) yoki {data,width,height,channels} xom piksellar
+    const isRaw = !!(src && src.data && src.width); let sw, sh;
+    if (isRaw) { sw = src.width; sh = src.height; }
+    else { const meta = await sharp(src, { failOn: "none" }).metadata(); sw = meta.orientation >= 5 ? meta.height : meta.width; sh = meta.orientation >= 5 ? meta.width : meta.height; }
     if (!sw || !sh) throw Error("rasm emas");
     const tw = Math.min(sw, MAXW), th = Math.round(sh * tw / sw);
-    const base = () => { const x = sharp(src, { failOn: "none" }).rotate(); return tw < sw ? x.resize({ width: tw, height: th, fit: "fill", kernel: "lanczos3" }) : x; }; // kichraytirish kerak bo'lmasa, qayta o'lchamlanmaydi
-    const out = []; let y = 0;
-    while (y < th) {
-      let e = Math.min(th, y + (cut ? CUT : 15000)); if (e < th) e = await cutAt(base, tw, y, e);
-      const h = e - y; let b;
-      for (const q of [WQ, WQ - 5, WQ - 10, WQ - 18]) { b = await base().extract({ left: 0, top: y, width: tw, height: h }).webp({ quality: q, effort: 4, smartSubsample: true }).toBuffer(); if (b.length < MAXB) break; } // smartSubsample: chiziq va matn atrofida rang yoyilmaydi
-      out.push({ buf: b, w: tw, h }); y = e;
-    }
+    const first = () => { const x = isRaw ? sharp(src.data, { raw: { width: src.width, height: src.height, channels: src.channels } }) : sharp(src, { failOn: "none" }).rotate(); return tw < sw ? x.resize({ width: tw, height: th, fit: "fill", kernel: "lanczos3" }) : x; };
+    let px = null; // sahifani bir marta ochib (va kichraytirib) olamiz; keyin har bir bo'lak shu xotiradan kesiladi
+    if (tw * th <= RAWPX) px = await first().flatten({ background: "#ffffff" }).toColourspace("srgb").raw().toBuffer({ resolveWithObject: true });
+    const base = px ? () => sharp(px.data, { raw: { width: px.info.width, height: px.info.height, channels: px.info.channels } }) : first;
+    const cuts = []; for (let y = 0; y < th;) { let e = Math.min(th, y + (cut ? CUT : 15000)); if (e < th) e = await cutAt(base, tw, y, e); cuts.push([y, e]); y = e; }
+    const out = new Array(cuts.length), enc = async i => {
+      const [y, e] = cuts[i], h = e - y; let b;
+      for (const q of [WQ, WQ - 3, WQ - 7, WQ - 12]) { b = await base().extract({ left: 0, top: y, width: tw, height: h }).webp({ quality: q, effort: EFF, smartSubsample: true }).toBuffer(); if (b.length < MAXB) break; } // smartSubsample: chiziq va matn atrofida rang yoyilmaydi
+      out[i] = { buf: b, w: tw, h };
+    };
+    let k = 0; await Promise.all(Array.from({ length: Math.min(px ? ENC_PAR : 1, cuts.length) }, async () => { while (k < cuts.length) await enc(k++); }));
     return out;
   }
   async function dl(fid) {
@@ -127,7 +138,16 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     } finally { clearInterval(iv); }
   }
   // PDF ni sahifama-sahifa chizadi. pdf-to-img sahifa xotirasini bo'shatmaydi, shuning uchun RAM ko'payib ketadi; bu yerda har sahifadan keyin hammasi darhol tozalanadi
-  async function renderPdf(pf, sc, onPage) {
+  async function nativeImg(page, OPS) { // sahifada bitta to'liq rasm bo'lsa, uni chizmasdan to'g'ridan-to'g'ri olamiz (tez va sifat yo'qolmaydi)
+    const ol = await page.getOperatorList(), ids = [], SAFE = new Set([OPS.save, OPS.restore, OPS.transform, OPS.beginMarkedContent, OPS.endMarkedContent, OPS.beginMarkedContentProps, OPS.setGState, OPS.constructPath, OPS.endPath, OPS.clip, OPS.eoClip, OPS.dependency]);
+    for (let i = 0; i < ol.fnArray.length; i++) { const f = ol.fnArray[i]; if (f === OPS.paintImageXObject) ids.push(ol.argsArray[i][0]); else if (!SAFE.has(f)) return null; }
+    if (ids.length != 1) return null;
+    const id = ids[0], img = (String(id).startsWith("g_") ? page.commonObjs : page.objs).get(id), ch = img && img.kind == 2 ? 3 : img && img.kind == 3 ? 4 : 0;
+    if (!ch || !img.data || img.data.length != img.width * img.height * ch) return null;
+    const vp = page.getViewport({ scale: 1 }), ir = img.width / img.height; if (Math.abs(vp.width / vp.height - ir) / ir > 0.02) return null;
+    return { data: Buffer.from(img.data.buffer, img.data.byteOffset, img.data.length), width: img.width, height: img.height, channels: ch };
+  }
+  async function renderPdf(pf, sc, onPage, opt = {}) {
     const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs"), Canvas = require("canvas"), dir = path.dirname(require.resolve("pdfjs-dist/package.json"));
     const cf = {
       create: (w, h) => { const canvas = Canvas.createCanvas(w, h); return { canvas, context: canvas.getContext("2d", { alpha: false }) }; },
@@ -137,10 +157,15 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const doc = await pdfjs.getDocument({ url: pf, disableAutoFetch: true, standardFontDataUrl: path.join(dir, "standard_fonts") + path.sep, cMapUrl: path.join(dir, "cmaps") + path.sep, cMapPacked: true, isEvalSupported: false, canvasFactory: cf }).promise;
     try {
       for (let n = 1; n <= doc.numPages; n++) {
-        const page = await doc.getPage(n), vp = page.getViewport({ scale: sc }), cc = cf.create(vp.width, vp.height);
-        let png; // canvas va sahifa xotirasi PNG tayyor bo'lishi bilanoq bo'shatiladi (kesish boshlanishidan oldin)
-        try { await page.render({ canvasContext: cc.context, viewport: vp }).promise; png = cc.canvas.toBuffer(); }
-        finally { page.cleanup(); cf.destroy(cc); }
+        const page = await doc.getPage(n);
+        if (opt.raw) { let nat = null; try { nat = await nativeImg(page, pdfjs.OPS); } catch (e) { nat = null; } if (nat) { try { await onPage(nat, n, doc.numPages); } finally { page.cleanup(); } continue; } }
+        const vp = page.getViewport({ scale: sc }), cc = cf.create(vp.width, vp.height);
+        let png; // canvas va sahifa xotirasi tayyor bo'lishi bilanoq bo'shatiladi (kesish boshlanishidan oldin)
+        try {
+          await page.render({ canvasContext: cc.context, viewport: vp }).promise;
+          if (opt.raw) { const w = cc.canvas.width, h = cc.canvas.height, id = cc.context.getImageData(0, 0, w, h); png = { data: Buffer.from(id.data.buffer, id.data.byteOffset, id.data.length), width: w, height: h, channels: 4 }; }
+          else png = cc.canvas.toBuffer();
+        } finally { page.cleanup(); cf.destroy(cc); }
         await onPage(png, n, doc.numPages);
       }
     } finally { await doc.destroy(); }
@@ -175,7 +200,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       let sc = estScale(pf);
       for (let t = 0; ; t++) {
         let pg = 0;
-        try { await renderPdf(pf, sc, async (png, n, total) => { await add(png); pg++; note(f, `⚙️ «${nm}»: sahifa ${n}/${total} tayyorlandi (${f.out.length} bo'lak)`); }); break; }
+        try { await renderPdf(pf, sc, async (png, n, total) => { await add(png); pg++; note(f, `⚙️ «${nm}»: sahifa ${n}/${total} tayyorlandi (${f.out.length} bo'lak)`); }, { raw: true }); break; }
         catch (e) { if (t >= 4 || !/too big|invalid value|size/i.test(e.message)) throw e; f.out = []; sc = Math.max(0.2, sc * 0.7); note(f, `⚙️ «${nm}»: sahifalar katta, masshtab kichraytirilmoqda (${sc.toFixed(2)})...`, true); }
       }
       fs.rmSync(pf, { force: true });
@@ -196,13 +221,14 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     enqueue(id, s, { mid: m.message_id, fid, name, kind, size, out: null, big: size > LIMIT });
   }
   function enqueue(id, s, f) {
-    f.chat = id; s.files.push(f); s.pending++; clearTimeout(s.t);
-    say(id, `📥 «${esc(f.name)}» qabul qilindi${f.size ? ` (${(f.size / 1048576).toFixed(1)} MB)` : ""}. Navbatda: ${s.pending}`).then(r => { f.pm = r && r.message_id; });
+    f.chat = id; s.files.push(f); s.pending++; clearTimeout(s.t); persist(id, s);
+    say(id, `${f.resumed ? "♻️" : "📥"} «${esc(f.name)}» ${f.resumed ? "qayta tayyorlanmoqda" : "qabul qilindi"}${f.size ? ` (${(f.size / 1048576).toFixed(1)} MB)` : ""}. Navbatda: ${s.pending}`).then(r => { f.pm = r && r.message_id; });
     s.q = s.q.then(() => prep(s, f)).catch(e => { console.error("prep:", e); f.out = null; s.errs.push(`${f.name}: ${e.message}`); s.files = s.files.filter(x => x !== f); if (s.multi) s.failed = true; note(f, `❌ «${esc(f.name)}»: ${esc(e.message)}`, true); })
-      .then(() => { s.pending--; if (!s.pending) s.t = setTimeout(() => status(id, s), 2000); });
+      .then(() => { s.pending--; persist(id, s); if (!s.pending) s.t = setTimeout(() => status(id, s), 2000); });
   }
   function status(id, s) {
     if (SS.get(id) !== s || s.pending || s.busy) return;
+    if (s.wantSave) { s.wantSave = false; return save(id, s); } // server qayta ishga tushganda saqlash buyrug'i bergan bo'lsa, o'zi davom ettiradi
     const ok = s.files.filter(f => f.out), n = ok.reduce((a, f) => a + f.out.length, 0), mb = (ok.reduce((a, f) => a + f.out.reduce((b, x) => b + x.size, 0), 0) / 1048576).toFixed(1);
     const errs = s.errs.splice(0), head = (ok.length ? (s.multi ? `Tayyor ✓ ${ok.length} fayl = ${ok.length} bob (${s.num}-bobdan) · ${n} bo'lak (${mb} MB)` : `Tayyor ✓ ${ok.length} fayl → ${n} bo'lak (${mb} MB)`) : "Tayyor fayl yo'q") + (s.multi && s.failed ? "\n⚠️ Xatoli fayl bor: raqamlar siljimasligi uchun /cancel qilib qaytadan boshlang." : "");
     say(id, head + (errs.length ? `\n⚠️ Xato: ${errs.map(esc).join("; ")}` : "") + (ok.length ? "\nYana fayl yuborishingiz yoki saqlashingiz mumkin." : "\nFaylni qayta yuboring yoki Google Drive havolasini tashlang."), ok.length ? SAVEKB : [[{ text: "Bekor ✕", callback_data: "cancel" }]]);
@@ -227,7 +253,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (s.failed) return say(id, "⚠️ Xatoli fayl bor: raqamlar siljib ketmasligi uchun /cancel bilan bekor qilib, havolani qayta yuboring.");
     files.forEach((f, i) => { if (f.n == null) f.n = s.num + i; });
     const todo = files.filter(f => !f.done), done = [];
-    s.busy = true;
+    s.busy = true; s.wantSave = true; persist(id, s);
     try {
       const cur = await M.findOne({ _id: s.mg._id }); if (!cur) throw Error("Manga topilmadi");
       const have = new Set((cur.chapters || []).map(c => c.num)); todo.forEach(f => { if (have.has(f.n)) throw Error(`${f.n}-bob allaqachon mavjud`); });
@@ -235,23 +261,23 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       for (const f of todo) {
         const n = f.n, all = f.out, note = await say(id, `📤 ${n}-bob yuklanmoqda: 0/${all.length}`), urls = []; let k = 0, dn = 0, fail = null, last = 0;
         const worker = async () => { while (k < all.length && !fail) { const j = k++; try { const buf = fs.readFileSync(all[j].p); let u, er; for (let t = 0; t < 3 && !u; t++) { try { u = await up(buf, bases); } catch (e) { er = e; } } if (!u) throw er; urls[j] = u; dn++; if (note && Date.now() - last > 3000) { last = Date.now(); edit(id, note.message_id, `📤 ${n}-bob yuklanmoqda: ${dn}/${all.length}`); } } catch (e) { fail = e; } } };
-        await Promise.all([worker(), worker(), worker()]); if (fail) throw fail;
+        await Promise.all(Array.from({ length: UP_PAR }, worker)); if (fail) throw fail;
         const cid = Date.now();
         await P.insertOne({ _id: cid, mid: s.mg._id, pages: all.map((x, j) => ({ u: urls[j], w: x.w, h: x.h })) });
         await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: n, vol: 0, season: 0, title: "", vip: s.vip ? 1 : 0, at: cid } } });
         if (notifyChapter) notifyChapter(s.mg, { num: n });
-        f.done = true; done.push(n); if (note) edit(id, note.message_id, `✓ ${n}-bob yuklandi (${all.length} bo'lak)`);
+        f.done = true; persist(id, s); done.push(n); if (note) edit(id, note.message_id, `✓ ${n}-bob yuklandi (${all.length} bo'lak)`);
       }
       const link = (SITE ? SITE + "/" : "animanxwa://") + `${s.mg.type.toLowerCase()}/${slug(s.mg.title) || s.mg._id}/${done[0]}`;
       await say(id, `${esc(s.mg.title)} ga\n<b>${done.length} ta bob yuklandi ✓</b> (${done[0]}–${done[done.length - 1]})\nHavola: ${link}`);
       reset(id);
-    } catch (e) { s.busy = false; say(id, "Xato: " + esc(e.message) + (done.length ? `\nShu safar yuklangan boblar: ${done.join(", ")}. Qolganlarini «Saqlash ✓» bilan davom ettiring.` : "\nQayta urinish uchun «Saqlash ✓» ni bosing."), SAVEKB); }
+    } catch (e) { s.busy = false; s.wantSave = false; persist(id, s); say(id, "Xato: " + esc(e.message) + (done.length ? `\nShu safar yuklangan boblar: ${done.join(", ")}. Qolganlarini «Saqlash ✓» bilan davom ettiring.` : "\nQayta urinish uchun «Saqlash ✓» ni bosing."), SAVEKB); }
   }
   async function save(id, s) {
     if (s.multi) return saveMulti(id, s);
     const all = s.files.filter(f => f.out).sort((a, b) => a.mid - b.mid).flatMap(f => f.out);
     if (!all.length) return say(id, "Saqlash uchun tayyor fayl yo'q. Fayl yuboring.");
-    s.busy = true;
+    s.busy = true; s.wantSave = true; persist(id, s);
     const note = await say(id, `Yuklanmoqda: 0/${all.length}`);
     try {
       const cur = await M.findOne({ _id: s.mg._id });
@@ -271,7 +297,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
           } catch (e) { fail = e; }
         }
       };
-      await Promise.all([worker(), worker(), worker()]);
+      await Promise.all(Array.from({ length: UP_PAR }, worker));
       if (fail) throw fail;
       const cid = Date.now();
       await P.insertOne({ _id: cid, mid: s.mg._id, pages: all.map((x, i) => ({ u: urls[i], w: x.w, h: x.h })) });
@@ -280,7 +306,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       const link = (SITE ? SITE + "/" : "animanxwa://") + `${s.mg.type.toLowerCase()}/${slug(s.mg.title) || s.mg._id}/${s.num}`;
       await say(id, `${esc(s.mg.title)} ga\n<b>${s.num}-bob yuklandi ✓</b>\nHavola: ${link}`);
       reset(id);
-    } catch (e) { s.busy = false; say(id, "Xato: " + esc(e.message) + "\nQayta urinish uchun «Saqlash ✓» ni bosing.", SAVEKB); }
+    } catch (e) { s.busy = false; s.wantSave = false; persist(id, s); say(id, "Xato: " + esc(e.message) + "\nQayta urinish uchun «Saqlash ✓» ni bosing.", SAVEKB); }
   }
 
   // ---- xabarlar ----
@@ -472,6 +498,20 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     await say(id, "Qaysi biri?", [...l.map(x => [{ text: `${x.title} (${x.type})`, callback_data: "rl:" + x._id }]), [{ text: "Bekor qilish", callback_data: "rl:x" }]]); return true;
   }
 
+  async function restore() {
+    for (const d of await C.find({ _id: { $regex: "^sess:" } }).toArray()) {
+      const id = Number(d._id.slice(5)); try {
+        if (SS.has(id)) continue;
+        const mg = await M.findOne({ _id: d.mgId }), todo = (d.files || []).filter(f => !f.done);
+        if (!mg || (!todo.length && !d.wantSave)) { await C.deleteOne({ _id: d._id }); continue; }
+        const s = Object.assign(fresh(), { mg, step: "files", num: d.num, multi: d.multi, vip: d.vip, wantSave: d.wantSave && todo.length > 0 });
+        SS.set(id, s); say(id, `♻️ Server yangilandi. «${esc(mg.title)}»: ${todo.length} ta fayl avtomatik qayta tayyorlanmoqda${d.wantSave ? ", tayyor bo'lgach o'zi saqlaydi" : ""}.`);
+        for (const f of todo) enqueue(id, s, { ...f, out: null, resumed: true });
+      } catch (e) { console.error("restore:", e.message); }
+    }
+  }
+  setTimeout(() => restore().catch(e => console.error("restore:", e.message)), +process.env.RESTORE_DELAY_MS || 25000); // eski nusxa to'xtashi uchun biroz kutiladi
+  process.on("SIGTERM", () => { for (const [id, s] of SS) if (s.step == "files" && (s.pending || s.busy)) say(id, "♻️ Server yangilanmoqda. Ish bir-ikki daqiqadan keyin avtomatik davom etadi, qayta yubormang."); setTimeout(() => process.exit(0), 1500); });
   const tarjima = require("./tarjima")({ tg, say, esc, ADMINS, C, db, TOKEN, sharp, dl, mtGet, renderPdf, estScale, MT_ON, LIMIT, MAXBIG }); // /tarjima va /tarjima_sozlash
   async function handle(u) {
     if (await tarjima.handle(u).catch(e => (console.error("tarjima:", e), false))) return;
