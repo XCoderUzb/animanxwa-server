@@ -472,7 +472,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     await say(id, "Qaysi biri?", [...l.map(x => [{ text: `${x.title} (${x.type})`, callback_data: "rl:" + x._id }]), [{ text: "Bekor qilish", callback_data: "rl:x" }]]); return true;
   }
 
+  const tarjima = require("./tarjima")({ tg, say, esc, ADMINS, C, db, TOKEN, sharp, dl, mtGet, renderPdf, estScale, MT_ON, LIMIT, MAXBIG }); // /tarjima va /tarjima_sozlash
   async function handle(u) {
+    if (await tarjima.handle(u).catch(e => (console.error("tarjima:", e), false))) return;
     if (await reelLink(u).catch(e => (console.error("reelLink:", e), false))) return;
     if (await reelHandle(u).catch(e => (console.error("reel:", e), false))) return;
     if (await payHandle(u).catch(e => (console.error("pay:", e), false))) return;
