@@ -3,7 +3,7 @@
 const fs = require("fs"), os = require("os"), path = require("path"), crypto = require("crypto");
 
 module.exports = function (X) {
-  const { tg, say, esc, ADMINS, C, db, TOKEN, sharp, dl, mtGet, renderPdf, estScale, MT_ON, LIMIT, MAXBIG } = X;
+  const { tg, say, esc, ADMINS, C, db, TOKEN, sharp, dl, mtGet, renderPdf, estScale, MT_ON, LIMIT, MAXBIG, memCap } = X;
   const TORII = "https://api.toriitranslate.com/api/v2/upload", GROQ_URL = "https://api.groq.com/openai/v1";
   const PROV = { torii: "Torii", gemini: "Gemini", openrouter: "OpenRouter", groq: "Groq" };
   const MODEL0 = { torii: "gemini-3.1-flash-lite", gemini: "gemini-3.1-flash-lite", openrouter: "google/gemini-3.1-flash-lite", groq: "openai/gpt-oss-120b" };
@@ -16,7 +16,7 @@ module.exports = function (X) {
 - System messages (RPG windows, status screens, quests, notifications, rewards, warnings, skills, attributes, levels, titles, items): translate fully and accurately. Keep numbers, statistics, symbols, percentages, ranks and formatting exactly as they are, use consistent terms, and never skip small system text.
 - Use correct Uzbek Latin orthography (oʻ, gʻ, sh, ch, ng). No Cyrillic, no Russian words.
 - Keep every line concise so it fits inside its speech bubble or window without overflowing.`;
-  const DEF = () => ({ engine: "torii", keys: { torii: [], gemini: [], openrouter: [], groq: [] }, models: { ...MODEL0 }, font: "wildwords", own: true, prompt: PROMPT0, glossary: "", fmap: {}, opt: { stroke: true, bubbles: false, align: "auto", minfont: 6, reason: "none", fallback: false } });
+  const DEF = () => ({ engine: "torii", keys: { torii: [], gemini: [], openrouter: [], groq: [] }, models: { ...MODEL0 }, font: "wildwords", own: true, prompt: PROMPT0, glossary: "", fmap: {}, type: "manhwa", opt: { stroke: true, bubbles: false, align: "auto", minfont: 6, reason: "none", fallback: false, merge: 5, marker: true } });
 
   // ---------- sozlamalar ----------
   let CFG = null;
@@ -81,7 +81,7 @@ module.exports = function (X) {
     if (t.addFontBackground && t.addBackgroundColor) return "narration";
     return "dialog";
   }
-  async function typeset(inpainted, texts, c) { // inpainted rasm ustiga tarjimani o'z fontingiz bilan yozadi -> JPEG
+  async function typeset(inpainted, texts, c, asPng) { // inpainted rasm ustiga tarjimani o'z fontingiz bilan yozadi -> JPEG
     const Canvas = require("canvas"); await loadFonts();
     const img = await Canvas.loadImage(inpainted), cv = Canvas.createCanvas(img.width, img.height), ctx = cv.getContext("2d", { alpha: false });
     ctx.drawImage(img, 0, 0);
@@ -96,7 +96,45 @@ module.exports = function (X) {
       lines.forEach((ln, i) => { const y = -(lines.length * lh) / 2 + lh / 2 + i * lh; if (c.opt.stroke && t.lineWidth > 0) { ctx.lineWidth = Math.max(1, Math.min(t.lineWidth, sz * 0.25)); ctx.strokeStyle = t.strokeColor || "#fff"; ctx.strokeText(ln, x0, y); } ctx.fillStyle = t.fillColor || "#000"; ctx.fillText(ln, x0, y); });
       ctx.restore();
     }
-    return { buf: cv.toBuffer("image/jpeg", { quality: 0.9, chromaSubsampling: false }), w: cv.width, h: cv.height };
+    return { buf: asPng ? cv.toBuffer("image/png", { compressionLevel: 3 }) : cv.toBuffer("image/jpeg", { quality: 0.9, chromaSubsampling: false }), w: cv.width, h: cv.height };
+  }
+
+  // ---------- manga: sahifalarni birlashtirib tarjima qilish (kredit tejash) ----------
+  const MKH = 16, MKC = [255, 0, 255], WMAX = +process.env.TR_WMAX || 1600;
+  const MERGE_PX = +process.env.MERGE_PX || Math.min(40e6, Math.max(6e6, ((memCap || 2e9) - 350 * 1048576) / 20)); // bitta so'rovdagi eng ko'p piksel (RAM ga qarab)
+  const dimsOf = async src => { if (src && src.data && src.width) return [src.width, src.height]; const m = await sharp(src, { failOn: "none" }).metadata(); return m.orientation >= 5 ? [m.height, m.width] : [m.width, m.height]; };
+  async function rgbOf(src, width) { // har qanday manbani RGB xom piksellarga aylantiradi (kerak bo'lsa eni bo'yicha o'lchaydi)
+    const raw = !!(src && src.data && src.width); let s = raw ? sharp(src.data, { raw: { width: src.width, height: src.height, channels: src.channels } }) : sharp(src, { failOn: "none" }).rotate();
+    if (width) s = s.resize({ width, kernel: "lanczos3" });
+    const { data, info } = await s.flatten({ background: "#ffffff" }).toColourspace("srgb").raw().toBuffer({ resolveWithObject: true }); return { data, w: info.width, h: info.height };
+  }
+  const layoutOf = (items, mk) => { let y = 0; const L = { items: [], mk, H: 0 }; items.forEach((it, i) => { if (i && mk) y += MKH; L.items.push({ y, h: it.h, n: it.n }); y += it.h; }); L.H = y; return L; };
+  async function buildPng(items, W, L) { // sahifalar orasiga pushti chiziq qo'yib, bitta uzun rasm yasaydi
+    const raw = Buffer.alloc(W * L.H * 3, 255); items.forEach((it, i) => it.data.copy(raw, L.items[i].y * W * 3));
+    if (L.mk) { const row = Buffer.alloc(W * 3); for (let x = 0; x < W; x++) { row[x * 3] = MKC[0]; row[x * 3 + 1] = MKC[1]; row[x * 3 + 2] = MKC[2]; } for (let i = 1; i < items.length; i++) for (let r = 0; r < MKH; r++) row.copy(raw, (L.items[i].y - MKH + r) * W * 3); }
+    const sp = { raw: { width: W, height: L.H, channels: 3 }, limitInputPixels: false }; let buf = await sharp(raw, sp).png({ compressionLevel: 3 }).toBuffer(), mime = "image/png";
+    if (buf.length > 45 * 1048576) { buf = await sharp(raw, sp).jpeg({ quality: 96, chromaSubsampling: "4:4:4" }).toBuffer(); mime = "image/jpeg"; }
+    return { buf, mime };
+  }
+  async function cutPages(png, L, W) { // tarjima qilingan uzun rasmni chiziqlarga qarab sahifalarga qaytarib kesadi; ishonch bo'lmasa null
+    const { data, info } = await sharp(png, { limitInputPixels: false }).flatten({ background: "#ffffff" }).toColourspace("srgb").raw().toBuffer({ resolveWithObject: true }), IW = info.width, ch = info.channels;
+    const jpg = (y, h) => sharp(data, { raw: info }).extract({ left: 0, top: y, width: IW, height: h }).jpeg({ quality: 90, chromaSubsampling: "4:4:4" }).toBuffer().then(b => ({ buf: b, w: IW, h }));
+    if (L.items.length == 1) return [await jpg(0, info.height)];
+    const isMk = r => { let ok = 0, n = 0; for (let x = 0; x < IW; x += 4) { const o = (r * IW + x) * ch; n++; if (Math.abs(data[o] - MKC[0]) < 40 && data[o + 1] < 60 && Math.abs(data[o + 2] - MKC[2]) < 40) ok++; } return ok >= n * 0.97; };
+    let ys = null; const k = IW / W, same = Math.abs(info.height / L.H - k) < 0.004;
+    if (same) { // eni va bo'yi bir xil nisbatda o'zgargan (yoki o'zgarmagan): joylar ma'lum
+      ys = L.items.map(it => ({ y: Math.round(it.y * k), h: Math.round(it.h * k) }));
+      let good = true; for (let i = 1; i < ys.length && good; i++) { const a = ys[i - 1].y + ys[i - 1].h, b = ys[i].y; good = b - a >= 2 && (k === 1 ? isMk(a) && isMk(b - 1) && !isMk(a - 1) && !isMk(b) : isMk(a + 1) && isMk(b - 2) && !isMk(a - 2) && !isMk(b + 1)); } // chiziq aynan kutilgan joyda bo'lishi shart
+      if (!good) ys = null; else if (k !== 1) ys = ys.map((p, i) => ({ y: p.y + (i ? 1 : 0), h: p.h - (i ? 1 : 0) - (i < ys.length - 1 ? 1 : 0) })); // o'lchami o'zgargan bo'lsa chekkadagi aralashgan piksellar kesib tashlanadi
+    }
+    if (!ys) { // chiziqlarni butun rasmdan qidiramiz
+      const runs = []; let s0 = -1; for (let r = 0; r < info.height; r++) { const m = isMk(r); if (m && s0 < 0) s0 = r; if (!m && s0 >= 0) { runs.push([s0, r]); s0 = -1; } } if (s0 >= 0) runs.push([s0, info.height]);
+      const good = runs.filter(([a, b]) => b - a >= MKH * k * 0.5); if (good.length != L.items.length - 1) return null;
+      const h0 = Math.round(L.items[0].h * k), hl = Math.round(L.items[L.items.length - 1].h * k), y0 = Math.max(0, good[0][0] - h0);
+      ys = [{ y: y0, h: good[0][0] - y0 }]; let prev = good[0][1]; for (let i = 1; i < good.length; i++) { ys.push({ y: prev, h: good[i][0] - prev }); prev = good[i][1]; } ys.push({ y: prev, h: Math.min(info.height - prev, hl) }); // yuqoridan/pastdan ortiqcha qo'shilgan qatorlar ham kesib tashlanadi
+      if (ys.some(p => p.h < 8)) return null;
+    }
+    const out = []; for (const p of ys) out.push(await jpg(p.y, p.h)); return out;
   }
 
   // ---------- PDF (oqim bilan yoziladi, RAM to'lmaydi; juda katta bo'lsa qismlarga bo'linadi) ----------
@@ -139,9 +177,9 @@ module.exports = function (X) {
     let j; try { j = JSON.parse(raw); } catch (e) { j = null; }
     if (!r.ok || !j || !j.image) { const msg = (j && (j.message || j.error || j.detail)) || raw.slice(0, 200) || "javob yo'q", e = Error(`Torii ${r.status}: ${msg}`); e.status = r.status; e.retry = +r.headers.get("retry-after") || 0; if (r.status == 401 || r.status == 403 || r.status == 402 || /credit|insufficient|balance/i.test(String(msg))) e.fatal = true; throw e; }
     const du = s => Buffer.from(String(s).split(",").pop(), "base64");
-    return { image: du(j.image), inpainted: j.inpainted ? du(j.inpainted) : null, texts: j.text || [], context: j.context || ctx };
+    const md = j.metadata || {}; return { image: du(j.image), inpainted: j.inpainted ? du(j.inpainted) : null, texts: j.text || [], context: j.context || ctx, credits: typeof md.credits_used == "number" ? md.credits_used : null, stack: md.stack_surcharge || 0 };
   }
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const sleep = ms => new Promise(r => setTimeout(r, process.env.TR_NOSLEEP ? 1 : ms));
 
   // ---------- ish (job) ----------
   const ST = new Map(); let RUN = null;
@@ -158,8 +196,9 @@ module.exports = function (X) {
     else fs.writeFileSync(dest, await dl(f.fid));
   }
   async function runJob(id, job) {
-    const c = await cfg(), dir = fs.mkdtempSync(path.join(os.tmpdir(), "tr-")), R = RUN = { cancel: false }, jk = "trjob:" + id; let ctx = job.ctx || "None", pm = null, lt = 0, bad = 0;
-    const keep = (from) => C.updateOne({ _id: jk }, { $set: { files: job.files, from, ctx, at: Date.now() } }, { upsert: true }).catch(() => {}); // server qayta ishga tushsa davom etish uchun
+    const c = await cfg(), dir = fs.mkdtempSync(path.join(os.tmpdir(), "tr-")), R = RUN = { cancel: false, noMerge: false, credits: 0, known: false, reqs: 0, pages: 0 }, jk = "trjob:" + id, manga = job.type == "manga";
+    let ctx = job.ctx || "None", pm = null, lt = 0, bad = 0;
+    const keep = from => C.updateOne({ _id: jk }, { $set: { files: job.files, type: job.type, from, ctx, at: Date.now() } }, { upsert: true }).catch(() => {}); // server qayta ishga tushsa davom etish uchun
     const upd = async (text, force) => { const t = Date.now(); if (!force && t - lt < 2500) return; lt = t; const kb = [[{ text: "⛔ To'xtatish", callback_data: "tr:stop" }]]; if (!pm) pm = (await tg("sendMessage", { chat_id: id, text, parse_mode: "HTML", reply_markup: { inline_keyboard: kb } }).catch(() => null)); else tg("editMessageText", { chat_id: id, message_id: pm.message_id, text, parse_mode: "HTML", reply_markup: { inline_keyboard: kb } }).catch(() => {}); };
     try {
       // fayllarni boblarga guruhlash: PDF = alohida bob, ketma-ket rasmlar = bitta bob
@@ -167,32 +206,61 @@ module.exports = function (X) {
       let stop = null; await keep(job.from || 0);
       for (let ci = job.from || 0; ci < chs.length && !stop && !R.cancel; ci++) {
         const ch = chs[ci], base = safeName(ch.name.replace(/\.[^.]+$/, "")) || "tarjima", out = new PdfOut(dir, 45 * 1048576), fails = []; let done = 0, tr = 0, total = 0;
-        const head = () => `🌐 <b>${esc(ch.name)}</b> (${ci + 1}/${chs.length}-bob)`;
+        const head = () => `🌐 <b>${esc(ch.name)}</b> (${ci + 1}/${chs.length}-bob)${manga ? " · 📚 manga" : ""}`, prog = () => upd(`${head()}\n${bar(done, total)} ${done}/${total || "?"}${fails.length ? ` · ⚠️ ${fails.length} xato` : ""}`);
+        const account = res => { R.reqs++; if (res.credits != null) { R.credits += res.credits; R.known = true; } };
+        const attempt = async (buf, mime) => { let res = null, err = null; for (let a = 0; a < 3 && !res; a++) { try { res = await torii(buf, mime, c, ctx); } catch (e) { err = e; if (e.fatal) break; await sleep(e.retry ? e.retry * 1000 : [2000, 6000, 12000][a]); } } return { res, err }; };
+        const final = res => (c.own && res.inpainted && Object.keys(c.fmap).length);
+        // --- manhwa: har bir uzun sahifa alohida ---
         const doPage = async (buf, mime, n) => {
-          if (R.cancel || stop) return; let res = null, err = null;
-          for (let a = 0; a < 3 && !res; a++) {
-            try { res = await torii(buf, mime, c, ctx); }
-            catch (e) { err = e; if (e.fatal) break; await sleep(e.retry ? e.retry * 1000 : [2000, 6000, 12000][a]); }
-          }
-          let page;
+          if (R.cancel || stop) return; const { res, err } = await attempt(buf, mime); let page;
           if (res) {
-            bad = 0; tr++; ctx = res.context;
-            try { page = (c.own && res.inpainted && Object.keys(c.fmap).length) ? await typeset(res.inpainted, res.texts, c) : await toJpg(res.image); }
+            bad = 0; tr++; ctx = res.context; account(res); R.pages++;
+            try { page = final(res) ? await typeset(res.inpainted, res.texts, c) : await toJpg(res.image); }
             catch (e) { console.error("typeset:", e.message); page = await toJpg(res.image); }
             if (page.h > 32000 || !page.buf) page = await toJpg(res.image);
           } else {
             fails.push(n); bad++; if (err && err.fatal) stop = err.message; else if (bad >= 3) stop = "ketma-ket 3 ta sahifada xato: " + (err && err.message);
             page = await toJpg(buf); // tarjima bo'lmagan sahifa asl holida qoladi
           }
-          out.add(page.buf, page.w, page.h); done++;
-          await upd(`${head()}\n${bar(done, total)} ${done}/${total || "?"}${fails.length ? ` · ⚠️ ${fails.length} xato` : ""}`);
+          out.add(page.buf, page.w, page.h); done++; await prog();
+        };
+        // --- manga: sahifalar birlashtiriladi, tarjimadan keyin chiziqlarga qarab kesiladi ---
+        let W = 0, grp = [], grpPx = 0;
+        const orig = async it => { const j = await sharp(it.data, { raw: { width: it.w, height: it.h, channels: 3 } }).jpeg({ quality: 92, chromaSubsampling: "4:4:4" }).toBuffer(); out.add(j, it.w, it.h); done++; };
+        const runGroup = async (items, Wg) => {
+          if (R.cancel || stop) return;
+          const L = layoutOf(items, c.opt.marker !== false && items.length > 1), pk = await buildPng(items, Wg, L), { res, err } = await attempt(pk.buf, pk.mime);
+          if (res) {
+            bad = 0; ctx = res.context; account(res);
+            if (items.length >= 3 && res.credits != null && res.credits > items.length * 0.8 && !R.noMerge) { R.noMerge = true; await say(id, `⚠️ Birlashtirish kredit tejamadi (${items.length} sahifa = ${res.credits} kredit${res.stack ? `, shundan ${res.stack} — «stack» qo'shimcha haqi` : ""}). Qolgan sahifalar alohida tarjima qilinadi.`); }
+            let pages = null;
+            try { const fin = final(res) ? (await typeset(res.inpainted, res.texts, c, true)).buf : res.image; pages = await cutPages(fin, L, Wg); } catch (e) { console.error("cut:", e.message); }
+            if (pages && pages.length == items.length) { tr += items.length; R.pages += items.length; for (const p of pages) out.add(p.buf, p.w, p.h); done += items.length; await prog(); return; }
+            console.error("kesib bo'lmadi, guruh bo'linadi");
+          } else if (err && err.fatal) { stop = err.message; for (const it of items) { fails.push(it.n); await orig(it); } return; }
+          if (items.length > 1) { const m = items.length >> 1; await runGroup(items.slice(0, m), Wg); await runGroup(items.slice(m), Wg); return; }
+          fails.push(items[0].n); bad++; if (bad >= 3) stop = "ketma-ket 3 ta xato: " + (err && err.message); await orig(items[0]); await prog();
+        };
+        const flush = async () => { const g = grp; grp = []; grpPx = 0; if (g.length) await runGroup(g, W); };
+        const feed = async (src, n) => {
+          const [sw, sh] = await dimsOf(src); if (!W) W = Math.min(sw, WMAX);
+          const spread = sw / sh > 1.1 || sh / sw > 3; // keng (yoyilma) yoki juda uzun sahifa birlashtirilmaydi
+          const p = await rgbOf(src, spread ? Math.min(sw, WMAX * 2) : W); p.n = n;
+          if (spread) { await flush(); await runGroup([p], p.w); return; }
+          const maxP = R.noMerge ? 1 : Math.max(1, c.opt.merge || 5);
+          if (grp.length && (grp.length >= maxP || grpPx + p.w * p.h > MERGE_PX)) await flush();
+          grp.push(p); grpPx += p.w * p.h; if (grp.length >= maxP) await flush();
         };
         if (ch.kind == "pdf") {
           const pf = path.join(dir, "in.pdf"); await upd(`${head()}\n⬇️ Yuklab olinmoqda...`, true); await getFileTo(ch.items[0], pf);
-          await renderPdf(pf, estScale(pf), async (png, n, tot) => { total = tot; await doPage(png, "image/png", n); }); fs.rmSync(pf, { force: true });
+          if (manga) { await renderPdf(pf, estScale(pf), async (src, n, tot) => { total = tot; await feed(src, n); }, { raw: true }); await flush(); }
+          else await renderPdf(pf, estScale(pf), async (png, n, tot) => { total = tot; await doPage(png, "image/png", n); });
+          fs.rmSync(pf, { force: true });
         } else {
           total = ch.items.length; let n = 0;
-          for (const it of ch.items) { if (R.cancel || stop) break; n++; const p = path.join(dir, "img" + n); await getFileTo(it, p); const b = fs.readFileSync(p); fs.rmSync(p, { force: true }); const m = await sharp(b).metadata(); await doPage(b, "image/" + (m.format == "jpeg" ? "jpeg" : m.format == "webp" ? "webp" : "png"), n); }
+          for (const it of ch.items) { if (R.cancel || stop) break; n++; const p = path.join(dir, "img" + n); await getFileTo(it, p); const b = fs.readFileSync(p); fs.rmSync(p, { force: true });
+            if (manga) await feed(b, n); else { const m = await sharp(b).metadata(); await doPage(b, "image/" + (m.format == "jpeg" ? "jpeg" : m.format == "webp" ? "webp" : "png"), n); } }
+          if (manga) await flush();
         }
         const files = out.finish();
         if (out.pages && tr) {
@@ -204,9 +272,10 @@ module.exports = function (X) {
         } else if (!stop) await say(id, `❌ «${esc(ch.name)}»: hech bir sahifa tarjima qilinmadi.`);
         pm = null; await keep(ci + 1);
       }
-      if (R.cancel) await say(id, "⛔ Tarjima to'xtatildi.");
-      else if (stop) await say(id, `⛔ Tarjima to'xtadi: ${esc(stop)}\nSozlamalarni tekshiring: /tarjima_sozlash`);
-      else await say(id, "✅ Hamma fayllar tarjima qilindi.");
+      const st = R.reqs ? `\n💳 ${R.pages} sahifa ${R.reqs} so'rovda${R.known ? `, sarf: <b>${+R.credits.toFixed(2)}</b> kredit` : ""}` : "";
+      if (R.cancel) await say(id, "⛔ Tarjima to'xtatildi." + st);
+      else if (stop) await say(id, `⛔ Tarjima to'xtadi: ${esc(stop)}\nSozlamalarni tekshiring: /tarjima_sozlash` + st);
+      else await say(id, "✅ Hamma fayllar tarjima qilindi." + st);
     } catch (e) { console.error("tarjima job:", e); await say(id, "❌ Tarjima jarayonida xato: " + esc(e.message)); }
     finally { fs.rmSync(dir, { recursive: true, force: true }); RUN = null; ST.delete(id); if (!R.restarting) C.deleteOne({ _id: jk }).catch(() => {}); }
   }
@@ -228,7 +297,8 @@ module.exports = function (X) {
     if (a == "m") { ST.delete(id); return mainMenu(id, mid); }
     if (a == "x") { ST.delete(id); return tg("deleteMessage", { chat_id: id, message_id: mid }).catch(() => {}); }
     if (a == "stop") { if (RUN) RUN.cancel = true; return; }
-    if (a == "go") { const s = ST.get(id); if (!s || s.kind != "collect") return; if (!s.files.length) return say(id, "Avval fayl yuboring."); if (RUN) return say(id, "Boshqa tarjima ketmoqda, kuting."); const job = { files: s.files }; ST.set(id, { kind: "run" }); say(id, `🚀 Boshlandi: ${job.files.length} ta fayl.`); return runJob(id, job); }
+    if (a == "go") { const s = ST.get(id); if (!s || s.kind != "collect") return; if (!s.files.length) return say(id, "Avval fayl yuboring."); if (RUN) return say(id, "Boshqa tarjima ketmoqda, kuting."); const job = { files: s.files, type: s.type }; ST.set(id, { kind: "run" }); say(id, `🚀 Boshlandi: ${job.files.length} ta fayl.`); return runJob(id, job); }
+    if (a == "type") { const s = ST.get(id); if (!s || s.kind != "collect" || !["manga", "manhwa"].includes(b)) return; s.type = b; c.type = b; await saveCfg(); return show(id, mid, collectText(s, c), collectKb(s)); }
     if (a == "clr") { const s = ST.get(id); if (s && s.kind == "collect") s.files = []; return say(id, "🗑 Ro'yxat tozalandi. Fayl yuboring."); }
     if (a == "eng") {
       if (b) { c.engine = b; await saveCfg(); return mainMenu(id, mid); }
@@ -257,10 +327,10 @@ module.exports = function (X) {
     }
     if (a == "opt") {
       const o = c.opt, cyc = (k, arr) => { o[k] = arr[(arr.indexOf(o[k]) + 1) % arr.length]; };
-      if (b == "stroke") o.stroke = !o.stroke; if (b == "bub") o.bubbles = !o.bubbles; if (b == "al") cyc("align", ["auto", "left", "center", "right"]); if (b == "mf") cyc("minfont", [6, 10, 14, 18]); if (b == "re") cyc("reason", ["none", "low", "medium", "high"]); if (b == "fb") o.fallback = !o.fallback;
+      if (b == "stroke") o.stroke = !o.stroke; if (b == "bub") o.bubbles = !o.bubbles; if (b == "al") cyc("align", ["auto", "left", "center", "right"]); if (b == "mf") cyc("minfont", [6, 10, 14, 18]); if (b == "re") cyc("reason", ["none", "low", "medium", "high"]); if (b == "fb") o.fallback = !o.fallback; if (b == "mg") cyc("merge", [3, 5, 8, 12]); if (b == "mk") o.marker = !o.marker;
       if (b) await saveCfg();
       const on = v => v ? "✅" : "❌";
-      return show(id, mid, "⚙️ <b>Qo'shimcha sozlamalar</b>\n\n• Kontur: matn atrofidagi ramka\n• Faqat pufaklar: ✅ bo'lsa SFX va fon yozuvlari tegilmaydi (lekin tizim oynalari ham o'tib ketishi mumkin)\n• Fikrlash: murakkab sahifalar uchun (kreditni ko'proq sarflaydi)\n• Zaxira: kalitingiz xato bersa Torii modeli tarjima qiladi (kredit ketadi)", [[B(`${on(o.stroke)} Kontur`, "opt:stroke"), B(`${on(o.bubbles)} Faqat pufaklar`, "opt:bub")], [B("↔️ Tekislash: " + o.align, "opt:al"), B("🔡 Min. o'lcham: " + o.minfont, "opt:mf")], [B("🧠 Fikrlash: " + o.reason, "opt:re"), B(`${on(o.fallback)} Zaxira`, "opt:fb")], back]);
+      return show(id, mid, "⚙️ <b>Qo'shimcha sozlamalar</b>\n\n• Kontur: matn atrofidagi ramka\n• Faqat pufaklar: ✅ bo'lsa SFX va fon yozuvlari tegilmaydi (lekin tizim oynalari ham o'tib ketishi mumkin)\n• Fikrlash: murakkab sahifalar uchun (kreditni ko'proq sarflaydi)\n• Zaxira: kalitingiz xato bersa Torii modeli tarjima qiladi (kredit ketadi)\n• Birlashtirish (faqat manga): bir so'rovga nechta sahifa. Ajratuvchi chiziq kesish aniqligini oshiradi", [[B(`${on(o.stroke)} Kontur`, "opt:stroke"), B(`${on(o.bubbles)} Faqat pufaklar`, "opt:bub")], [B("📚 Birlashtirish: " + o.merge + " sahifa", "opt:mg"), B(`${on(o.marker)} Ajratuvchi chiziq`, "opt:mk")], [B("↔️ Tekislash: " + o.align, "opt:al"), B("🔡 Min. o'lcham: " + o.minfont, "opt:mf")], [B("🧠 Fikrlash: " + o.reason, "opt:re"), B(`${on(o.fallback)} Zaxira`, "opt:fb")], back]);
     }
     if (a == "bal") {
       const k = pick(c, "torii"); if (!k) return say(id, "Avval Torii kalitini kiriting.");
@@ -281,12 +351,14 @@ module.exports = function (X) {
   }
 
   // ---------- kirish nuqtasi ----------
+  const collectText = (s, c) => `🌐 <b>Tarjima</b> · ${PROV[c.engine]}\nTuri: <b>${s.type == "manga" ? "📚 Manga" : "📜 Manhwa/Manhua"}</b> — ${s.type == "manga" ? `sahifalar ${c.opt.merge} tagacha birlashtirib tarjima qilinadi (kredit tejaladi), keyin o'z joyiga kesiladi` : "uzun sahifalar alohida tarjima qilinadi"}.\n\nPDF yoki rasmlarni (JPG, PNG, WEBP) yuboring. Har bir PDF alohida bob bo'ladi, ketma-ket rasmlar esa bitta bob.\nTayyor bo'lgach «▶️ Boshlash» ni bosing.`;
+  const collectKb = s => [[B((s.type == "manga" ? "✅ " : "") + "📚 Manga", "type:manga"), B((s.type == "manhwa" ? "✅ " : "") + "📜 Manhwa", "type:manhwa")], [B("▶️ Boshlash", "go"), B("🗑 Tozalash", "clr")], [B("✖️ Bekor qilish", "x")]];
   async function startCollect(id) {
     const c = await cfg(); if (!c.keys.torii.length) return say(id, "Avval Torii API kalitini kiriting: /tarjima_sozlash → API kalitlar");
     if (c.engine != "torii" && !c.keys[c.engine].length) return say(id, `${PROV[c.engine]} kaliti yo'q. /tarjima_sozlash orqali kiriting yoki tarjimonni almashtiring.`);
     if (RUN) return say(id, "Hozir boshqa tarjima ketmoqda, tugashini kuting.");
-    ST.set(id, { kind: "collect", files: [] });
-    return say(id, `🌐 <b>Tarjima</b> · ${PROV[c.engine]}\nPDF yoki rasmlarni (JPG, PNG, WEBP) yuboring. Har bir PDF alohida bob bo'ladi, ketma-ket rasmlar esa bitta bob.\nTayyor bo'lgach «▶️ Boshlash» ni bosing.`, [[B("▶️ Boshlash", "go"), B("🗑 Tozalash", "clr")], [B("✖️ Bekor qilish", "x")]]);
+    const s = { kind: "collect", files: [], type: c.type || "manhwa" }; ST.set(id, s);
+    return tg("sendMessage", { chat_id: id, text: collectText(s, c), parse_mode: "HTML", reply_markup: { inline_keyboard: collectKb(s) } });
   }
   async function handle(u) {
     const q = u.callback_query;
@@ -335,7 +407,7 @@ module.exports = function (X) {
   async function restoreJobs() {
     for (const d of await C.find({ _id: { $regex: "^trjob:" } }).toArray()) {
       const id = Number(d._id.slice(6)); if (RUN || ST.has(id)) continue;
-      ST.set(id, { kind: "run" }); say(id, "♻️ Server yangilandi. Tarjima to'xtagan joyidan davom ettiriladi (tugallanmagan bob boshidan qayta boshlanadi)."); runJob(id, { files: d.files, from: d.from || 0, ctx: d.ctx });
+      ST.set(id, { kind: "run" }); say(id, "♻️ Server yangilandi. Tarjima to'xtagan joyidan davom ettiriladi (tugallanmagan bob boshidan qayta boshlanadi)."); runJob(id, { files: d.files, from: d.from || 0, ctx: d.ctx, type: d.type });
     }
   }
   setTimeout(() => restoreJobs().catch(e => console.error("restoreJobs:", e.message)), +process.env.RESTORE_DELAY_MS || 25000);

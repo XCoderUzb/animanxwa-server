@@ -512,7 +512,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   }
   setTimeout(() => restore().catch(e => console.error("restore:", e.message)), +process.env.RESTORE_DELAY_MS || 25000); // eski nusxa to'xtashi uchun biroz kutiladi
   process.on("SIGTERM", () => { for (const [id, s] of SS) if (s.step == "files" && (s.pending || s.busy)) say(id, "♻️ Server yangilanmoqda. Ish bir-ikki daqiqadan keyin avtomatik davom etadi, qayta yubormang."); setTimeout(() => process.exit(0), 1500); });
-  const tarjima = require("./tarjima")({ tg, say, esc, ADMINS, C, db, TOKEN, sharp, dl, mtGet, renderPdf, estScale, MT_ON, LIMIT, MAXBIG }); // /tarjima va /tarjima_sozlash
+  const tarjima = require("./tarjima")({ tg, say, esc, ADMINS, C, db, TOKEN, sharp, dl, mtGet, renderPdf, estScale, MT_ON, LIMIT, MAXBIG, memCap }); // /tarjima va /tarjima_sozlash
   async function handle(u) {
     if (await tarjima.handle(u).catch(e => (console.error("tarjima:", e), false))) return;
     if (await reelLink(u).catch(e => (console.error("reelLink:", e), false))) return;
