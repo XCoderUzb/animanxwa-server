@@ -3,7 +3,7 @@
 const fs = require("fs"), os = require("os"), path = require("path"), crypto = require("crypto");
 
 module.exports = function (X) {
-  const { tg, say, esc, ADMINS, C, db, TOKEN, sharp, dl, mtGet, renderPdf, estScale, MT_ON, LIMIT, MAXBIG, memCap } = X;
+  const { tg, say, esc, ADMINS, C, db, TOKEN, sharp, dl, mtGet, renderPdf, estScale, MT_ON, LIMIT, MAXBIG, memCap } = X; // X.access(uid): "admin" | "translator" | null; X.denied(uid); X.getPolicy(); X.setPolicy(who)
   const TORII = "https://api.toriitranslate.com/api/v2/upload", GROQ_URL = "https://api.groq.com/openai/v1";
   const PROV = { torii: "Torii", gemini: "Gemini", openrouter: "OpenRouter", groq: "Groq" };
   const MODEL0 = { torii: "gemini-3.1-flash-lite", gemini: "gemini-3.1-flash-lite", openrouter: "google/gemini-3.1-flash-lite", groq: "openai/gpt-oss-120b" };
@@ -19,14 +19,16 @@ module.exports = function (X) {
   const DEF = () => ({ engine: "torii", keys: { torii: [], gemini: [], openrouter: [], groq: [] }, models: { ...MODEL0 }, font: "wildwords", own: true, prompt: PROMPT0, glossary: "", fmap: {}, type: "manhwa", opt: { stroke: true, bubbles: false, align: "auto", minfont: 6, reason: "none", fallback: false, merge: 5, marker: true } });
 
   // ---------- sozlamalar ----------
-  let CFG = null;
-  async function cfg() {
-    if (CFG) return CFG;
-    const d = DEF(), s = ((await C.findOne({ _id: "tr" })) || {}).v || {};
+  const CFGS = new Map(); // har bir foydalanuvchining sozlamalari (kalitlar, model, prompt, fontlar) alohida va boshqalarga ko'rinmaydi
+  async function cfg(uid) {
+    if (CFGS.has(uid)) return CFGS.get(uid);
+    let doc = await C.findOne({ _id: "tr:" + uid });
+    if (!doc && ADMINS.has(String(uid))) doc = await C.findOne({ _id: "tr" }); // eski umumiy sozlama adminlarga o'tadi
+    const d = DEF(), s = (doc || {}).v || {};
     for (const k of Object.keys(d)) if (s[k] !== undefined) d[k] = (d[k] && typeof d[k] == "object" && !Array.isArray(d[k])) ? { ...d[k], ...s[k] } : s[k];
-    return CFG = d;
+    d.uid = uid; CFGS.set(uid, d); return d;
   }
-  const saveCfg = () => C.updateOne({ _id: "tr" }, { $set: { v: CFG } }, { upsert: true });
+  const saveCfg = uid => C.updateOne({ _id: "tr:" + uid }, { $set: { v: CFGS.get(uid) } }, { upsert: true });
   const mask = k => k.length <= 10 ? "••••" : k.slice(0, 4) + "…" + k.slice(-4);
   const rr = {}, pick = (c, p) => { const l = c.keys[p]; if (!l.length) return ""; rr[p] = ((rr[p] || 0) + 1) % l.length; return l[rr[p]]; };
   const glossJson = t => (t || "").split("\n").map(l => l.trim()).filter(Boolean).map(l => { const m = l.match(/^(.+?)\s*(?:=|:|—|->)\s*(.+)$/); return m ? { key: m[1].trim(), value: m[2].trim() } : null; }).filter(Boolean);
@@ -54,16 +56,17 @@ module.exports = function (X) {
     const narr = best(ok, f => (f.italic ? 3 : 0) + sc(f, /italic|serif|script|pen|brush|hand|kalam/i) * 2 - Math.abs(f.weight - 400) / 300);
     return { dialog: dialog.file, shout: shout.file, system: system.file, narration: narr.file };
   }
-  async function loadFonts() { // Mongo dagi fontlarni diskka yozib, canvas ga ulaydi
+  const fq = uid => ADMINS.has(String(uid)) ? { $or: [{ owner: uid }, { owner: { $exists: false } }] } : { owner: uid }; // admin eski (egasiz) fontlarni ham ko'radi
+  async function loadFonts(uid) { // Mongo dagi fontlarni diskka yozib, canvas ga ulaydi
     const Canvas = require("canvas"); fs.mkdirSync(FDIR, { recursive: true });
-    for (const d of await FC().find({}).toArray()) {
+    for (const d of await FC().find(fq(uid)).toArray()) {
       const buf = Buffer.isBuffer(d.data) ? d.data : d.data.buffer, h = crypto.createHash("sha1").update(buf).digest("hex").slice(0, 8), key = d._id;
       if (fam[key] && fam[key].h == h) continue;
       const p = path.join(FDIR, h + path.extname(key).toLowerCase()); if (!fs.existsSync(p)) fs.writeFileSync(p, buf);
       Canvas.registerFont(p, { family: "trf" + h }); fam[key] = { h, family: "trf" + h, apos: (d.meta && d.meta.apos) || "'" };
     }
   }
-  async function refreshRoles(c) { const l = (await FC().find({}, { projection: { data: 0 } }).toArray()).map(d => d.meta); c.fmap = roles(l); await saveCfg(); return l; }
+  async function refreshRoles(c, uid) { const l = (await FC().find(fq(uid), { projection: { data: 0 } }).toArray()).map(d => d.meta); c.fmap = roles(l); await saveCfg(uid); return l; }
 
   // ---------- mahalliy yozuv (o'z fontlaringiz bilan) ----------
   const wrapTxt = (ctx, text, w) => {
@@ -82,7 +85,7 @@ module.exports = function (X) {
     return "dialog";
   }
   async function typeset(inpainted, texts, c, asPng) { // inpainted rasm ustiga tarjimani o'z fontingiz bilan yozadi -> JPEG
-    const Canvas = require("canvas"); await loadFonts();
+    const Canvas = require("canvas"); await loadFonts(c.uid);
     const img = await Canvas.loadImage(inpainted), cv = Canvas.createCanvas(img.width, img.height), ctx = cv.getContext("2d", { alpha: false });
     ctx.drawImage(img, 0, 0);
     const sizes = texts.map(t => parseFloat((t.font || "").match(/([\d.]+)px/)?.[1] || 0)).filter(Boolean).sort((a, b) => a - b), med = sizes[sizes.length >> 1] || 30;
@@ -182,7 +185,15 @@ module.exports = function (X) {
   const sleep = ms => new Promise(r => setTimeout(r, process.env.TR_NOSLEEP ? 1 : ms));
 
   // ---------- ish (job) ----------
-  const ST = new Map(); let RUN = null;
+  const ST = new Map(); let CUR = null, BUSY = false; const Q = [];
+  async function pump() { // serverda bir vaqtda faqat bitta tarjima ishlaydi (RAM uchun); qolganlari navbat bilan
+    if (BUSY || !Q.length) return; BUSY = true; const { id, job } = Q.shift();
+    try { await runJob(id, job); } catch (e) { console.error("pump:", e); } finally { BUSY = false; pump(); }
+  }
+  function enqueueJob(id, job) {
+    ST.set(id, { kind: "run" }); C.updateOne({ _id: "trjob:" + id }, { $set: { files: job.files, type: job.type, from: job.from || 0, ctx: job.ctx || "None", at: Date.now() } }, { upsert: true }).catch(() => {});
+    Q.push({ id, job }); if (BUSY || Q.length > 1) say(id, `⏳ Navbatda: ${Q.length + (BUSY ? 1 : 0)}-o'rin. Oldingi ish tugagach avtomatik boshlanadi.`); pump();
+  }
   const bar = (a, b) => "█".repeat(Math.round(10 * a / Math.max(1, b))) + "░".repeat(10 - Math.round(10 * a / Math.max(1, b)));
   const safeName = s => String(s).replace(/[\\/:*?"<>|\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
   async function sendDoc(id, file, name, caption) {
@@ -196,7 +207,7 @@ module.exports = function (X) {
     else fs.writeFileSync(dest, await dl(f.fid));
   }
   async function runJob(id, job) {
-    const c = await cfg(), dir = fs.mkdtempSync(path.join(os.tmpdir(), "tr-")), R = RUN = { cancel: false, noMerge: false, credits: 0, known: false, reqs: 0, pages: 0 }, jk = "trjob:" + id, manga = job.type == "manga";
+    const c = await cfg(id), dir = fs.mkdtempSync(path.join(os.tmpdir(), "tr-")), R = CUR = { id, cancel: false, noMerge: false, credits: 0, known: false, reqs: 0, pages: 0 }, jk = "trjob:" + id, manga = job.type == "manga";
     let ctx = job.ctx || "None", pm = null, lt = 0, bad = 0;
     const keep = from => C.updateOne({ _id: jk }, { $set: { files: job.files, type: job.type, from, ctx, at: Date.now() } }, { upsert: true }).catch(() => {}); // server qayta ishga tushsa davom etish uchun
     const upd = async (text, force) => { const t = Date.now(); if (!force && t - lt < 2500) return; lt = t; const kb = [[{ text: "⛔ To'xtatish", callback_data: "tr:stop" }]]; if (!pm) pm = (await tg("sendMessage", { chat_id: id, text, parse_mode: "HTML", reply_markup: { inline_keyboard: kb } }).catch(() => null)); else tg("editMessageText", { chat_id: id, message_id: pm.message_id, text, parse_mode: "HTML", reply_markup: { inline_keyboard: kb } }).catch(() => {}); };
@@ -277,7 +288,7 @@ module.exports = function (X) {
       else if (stop) await say(id, `⛔ Tarjima to'xtadi: ${esc(stop)}\nSozlamalarni tekshiring: /tarjima_sozlash` + st);
       else await say(id, "✅ Hamma fayllar tarjima qilindi." + st);
     } catch (e) { console.error("tarjima job:", e); await say(id, "❌ Tarjima jarayonida xato: " + esc(e.message)); }
-    finally { fs.rmSync(dir, { recursive: true, force: true }); RUN = null; ST.delete(id); if (!R.restarting) C.deleteOne({ _id: jk }).catch(() => {}); }
+    finally { fs.rmSync(dir, { recursive: true, force: true }); CUR = null; ST.delete(id); if (!R.restarting) C.deleteOne({ _id: jk }).catch(() => {}); }
   }
 
   // ---------- menyular ----------
@@ -288,20 +299,21 @@ module.exports = function (X) {
   }
   const B = (t, d) => ({ text: t, callback_data: "tr:" + d }), back = [B("⬅️ Orqaga", "m")];
   async function mainMenu(id, mid) {
-    const c = await cfg(), n = p => c.keys[p].length, fl = Object.keys(c.fmap).length;
+    const c = await cfg(id), n = p => c.keys[p].length, fl = Object.keys(c.fmap).length;
     const txt = `⚙️ <b>Tarjima sozlamalari</b>\n\n🔁 Tarjimon: <b>${PROV[c.engine]}</b> (<code>${esc(c.models[c.engine] || "—")}</code>)\n🔑 Kalitlar: Torii ${n("torii")} · Gemini ${n("gemini")} · OpenRouter ${n("openrouter")} · Groq ${n("groq")}\n🔤 Shrift: ${c.own && fl ? "mening fontlarim" : "Torii · " + esc(c.font)}\n📝 Prompt: ${c.prompt == PROMPT0 ? "standart" : "o'zgartirilgan"} · 📖 Lug'at: ${glossJson(c.glossary).length} ta`;
-    return show(id, mid, txt, [[B("🔁 Tarjimon", "eng"), B("🔑 API kalitlar", "keys")], [B("🤖 Model", "model"), B("🔤 Fontlar", "font")], [B("📝 Prompt", "prompt"), B("📖 Lug'at", "gl")], [B("⚙️ Qo'shimcha", "opt"), B("💳 Torii balansi", "bal")], [B("✖️ Yopish", "x")]]);
+    return show(id, mid, txt, [[B("🔁 Tarjimon", "eng"), B("🔑 API kalitlar", "keys")], [B("🤖 Model", "model"), B("🔤 Fontlar", "font")], [B("📝 Prompt", "prompt"), B("📖 Lug'at", "gl")], [B("⚙️ Qo'shimcha", "opt"), B("💳 Torii balansi", "bal")], ...(ADMINS.has(String(id)) ? [[B("👥 Kim ishlata oladi: " + ((await X.getPolicy()) == "translators" ? "tarjimonlar + admin" : "faqat admin"), "pol")]] : []), [B("✖️ Yopish", "x")]]);
   }
-  async function onCb(id, mid, d) {
-    const c = await cfg(), [a, b, e] = d.split(":");
+  async function onCb(id, mid, d, lv) {
+    const c = await cfg(id), [a, b, e] = d.split(":");
     if (a == "m") { ST.delete(id); return mainMenu(id, mid); }
     if (a == "x") { ST.delete(id); return tg("deleteMessage", { chat_id: id, message_id: mid }).catch(() => {}); }
-    if (a == "stop") { if (RUN) RUN.cancel = true; return; }
-    if (a == "go") { const s = ST.get(id); if (!s || s.kind != "collect") return; if (!s.files.length) return say(id, "Avval fayl yuboring."); if (RUN) return say(id, "Boshqa tarjima ketmoqda, kuting."); const job = { files: s.files, type: s.type }; ST.set(id, { kind: "run" }); say(id, `🚀 Boshlandi: ${job.files.length} ta fayl.`); return runJob(id, job); }
-    if (a == "type") { const s = ST.get(id); if (!s || s.kind != "collect" || !["manga", "manhwa"].includes(b)) return; s.type = b; c.type = b; await saveCfg(); return show(id, mid, collectText(s, c), collectKb(s)); }
+    if (a == "pol") { if (!ADMINS.has(String(id))) return; await X.setPolicy((await X.getPolicy()) == "translators" ? "admin" : "translators"); return mainMenu(id, mid); }
+    if (a == "stop") { if (CUR && CUR.id == id) CUR.cancel = true; else { const i = Q.findIndex(x => x.id == id); if (i >= 0) { Q.splice(i, 1); ST.delete(id); C.deleteOne({ _id: "trjob:" + id }).catch(() => {}); return say(id, "⛔ Navbatdan olib tashlandi."); } } return; }
+    if (a == "go") { const s = ST.get(id); if (!s || s.kind != "collect") return; if (!s.files.length) return say(id, "Avval fayl yuboring."); const job = { files: s.files, type: s.type }; say(id, `🚀 Qabul qilindi: ${job.files.length} ta fayl.`); return enqueueJob(id, job); }
+    if (a == "type") { const s = ST.get(id); if (!s || s.kind != "collect" || !["manga", "manhwa"].includes(b)) return; s.type = b; c.type = b; await saveCfg(id); return show(id, mid, collectText(s, c), collectKb(s)); }
     if (a == "clr") { const s = ST.get(id); if (s && s.kind == "collect") s.files = []; return say(id, "🗑 Ro'yxat tozalandi. Fayl yuboring."); }
     if (a == "eng") {
-      if (b) { c.engine = b; await saveCfg(); return mainMenu(id, mid); }
+      if (b) { c.engine = b; await saveCfg(id); return mainMenu(id, mid); }
       return show(id, mid, "🔁 <b>Tarjimonni tanlang</b>\n\nMatn aniqlash, tozalash va yozishni har doim <b>Torii</b> bajaradi (Torii kaliti shart). Tarjimani esa tanlangan model qiladi: Gemini, OpenRouter yoki Groq kalitingiz bo'lsa, Torii kreditidan tejaysiz (rasmiga 1 kredit).", [Object.keys(PROV).slice(0, 2).map(p => B((c.engine == p ? "✅ " : "") + PROV[p], "eng:" + p)), Object.keys(PROV).slice(2).map(p => B((c.engine == p ? "✅ " : "") + PROV[p], "eng:" + p)), back]);
     }
     if (a == "keys") {
@@ -310,25 +322,25 @@ module.exports = function (X) {
       return show(id, mid, `🔑 <b>${PROV[b]} kalitlari</b>\n${l}\n\nBir nechta kalit qo'shsangiz, navbat bilan ishlatiladi.`, [[B("➕ Kalit qo'shish", "ka:" + b)], ...c.keys[b].map((k, i) => [B(`🗑 ${i + 1}-kalitni o'chirish`, "kd:" + b + ":" + i)]), [B("⬅️ Orqaga", "keys")]]);
     }
     if (a == "ka") { ST.set(id, { kind: "key", p: b, mid }); return say(id, `🔑 ${PROV[b]} API kalitini yuboring (xabar xavfsizlik uchun avtomatik o'chiriladi).`); }
-    if (a == "kd") { c.keys[b].splice(+e, 1); await saveCfg(); return onCb(id, mid, "keys:" + b); }
+    if (a == "kd") { c.keys[b].splice(+e, 1); await saveCfg(id); return onCb(id, mid, "keys:" + b); }
     if (a == "model") {
       if (b && !e) { ST.set(id, { kind: "model", p: b, mid }); return say(id, `🤖 ${PROV[b]} uchun model nomini yuboring.\nHozirgi: <code>${esc(c.models[b] || "—")}</code>\nStandart: <code>${esc(MODEL0[b])}</code>\n(Torii modellari ro'yxati: toriitranslate.com/api → Translate → Translator)`); }
       return show(id, mid, "🤖 <b>Model</b>\nQaysi xizmat modelini o'zgartirasiz?\n\n" + Object.keys(PROV).map(p => `${PROV[p]}: <code>${esc(c.models[p])}</code>`).join("\n"), [Object.keys(PROV).slice(0, 2).map(p => B(PROV[p], "model:" + p)), Object.keys(PROV).slice(2).map(p => B(PROV[p], "model:" + p)), back]);
     }
     if (a == "prompt") {
       if (b == "set") { ST.set(id, { kind: "prompt", mid }); return say(id, "📝 Yangi promptni yuboring (eng ko'pi bilan 2000 belgi, inglizcha yozgan ma'qul)."); }
-      if (b == "def") { c.prompt = PROMPT0; await saveCfg(); return onCb(id, mid, "prompt"); }
+      if (b == "def") { c.prompt = PROMPT0; await saveCfg(id); return onCb(id, mid, "prompt"); }
       return show(id, mid, `📝 <b>Tarjima prompti</b> (${c.prompt.length}/2000)\n\n<pre>${esc(c.prompt.slice(0, 900))}${c.prompt.length > 900 ? "…" : ""}</pre>\nTozalash va yozuv joylashtirishni Torii o'zi qiladi, shuning uchun prompt faqat tarjima uchun.`, [[B("✏️ O'zgartirish", "prompt:set"), B("♻️ Standart", "prompt:def")], back]);
     }
     if (a == "gl") {
       if (b == "set") { ST.set(id, { kind: "gl", mid }); return say(id, "📖 Lug'atni yuboring, har qatorda bittadan:\n<code>Remina = Remina, qiz, qahramon</code>\n<code>霊石 = Ruh toshi</code>"); }
-      if (b == "clr") { c.glossary = ""; await saveCfg(); return onCb(id, mid, "gl"); }
+      if (b == "clr") { c.glossary = ""; await saveCfg(id); return onCb(id, mid, "gl"); }
       return show(id, mid, `📖 <b>Lug'at</b> (${glossJson(c.glossary).length} ta)\n\n<pre>${esc(c.glossary.slice(0, 800)) || "bo'sh"}</pre>\nIsmlar va atamalar barcha sahifalarda bir xil tarjima qilinadi.`, [[B("✏️ Yozish", "gl:set"), B("🗑 Tozalash", "gl:clr")], back]);
     }
     if (a == "opt") {
       const o = c.opt, cyc = (k, arr) => { o[k] = arr[(arr.indexOf(o[k]) + 1) % arr.length]; };
       if (b == "stroke") o.stroke = !o.stroke; if (b == "bub") o.bubbles = !o.bubbles; if (b == "al") cyc("align", ["auto", "left", "center", "right"]); if (b == "mf") cyc("minfont", [6, 10, 14, 18]); if (b == "re") cyc("reason", ["none", "low", "medium", "high"]); if (b == "fb") o.fallback = !o.fallback; if (b == "mg") cyc("merge", [3, 5, 8, 12]); if (b == "mk") o.marker = !o.marker;
-      if (b) await saveCfg();
+      if (b) await saveCfg(id);
       const on = v => v ? "✅" : "❌";
       return show(id, mid, "⚙️ <b>Qo'shimcha sozlamalar</b>\n\n• Kontur: matn atrofidagi ramka\n• Faqat pufaklar: ✅ bo'lsa SFX va fon yozuvlari tegilmaydi (lekin tizim oynalari ham o'tib ketishi mumkin)\n• Fikrlash: murakkab sahifalar uchun (kreditni ko'proq sarflaydi)\n• Zaxira: kalitingiz xato bersa Torii modeli tarjima qiladi (kredit ketadi)\n• Birlashtirish (faqat manga): bir so'rovga nechta sahifa. Ajratuvchi chiziq kesish aniqligini oshiradi", [[B(`${on(o.stroke)} Kontur`, "opt:stroke"), B(`${on(o.bubbles)} Faqat pufaklar`, "opt:bub")], [B("📚 Birlashtirish: " + o.merge + " sahifa", "opt:mg"), B(`${on(o.marker)} Ajratuvchi chiziq`, "opt:mk")], [B("↔️ Tekislash: " + o.align, "opt:al"), B("🔡 Min. o'lcham: " + o.minfont, "opt:mf")], [B("🧠 Fikrlash: " + o.reason, "opt:re"), B(`${on(o.fallback)} Zaxira`, "opt:fb")], back]);
     }
@@ -339,11 +351,11 @@ module.exports = function (X) {
     }
     if (a == "font") {
       if (b == "add") { ST.set(id, { kind: "font", mid }); return say(id, "🔤 Font fayllarini (.ttf yoki .otf) hujjat sifatida yuboring. Bir nechta yuborsangiz bo'ladi. Tugagach «⬅️ Orqaga» ni bosing.\n\nEslatma: font lotin harflarini va oʻ gʻ belgilarini qo'llashi kerak."); }
-      if (b == "own") { c.own = !c.own; await saveCfg(); return onCb(id, mid, "font"); }
-      if (b == "del") { const l = await FC().find({}, { projection: { data: 0 } }).toArray(); const f = l[+e]; if (f) { await FC().deleteOne({ _id: f._id }); await refreshRoles(c); } return onCb(id, mid, "font"); }
-      if (b == "re") { await refreshRoles(c); return onCb(id, mid, "font"); }
-      if (b == "t") { const f = TFONTS[+e]; if (f) { c.font = f[1]; await saveCfg(); } return onCb(id, mid, "font"); }
-      const l = (await FC().find({}, { projection: { data: 0 } }).toArray()).map(d => d.meta), nm = f => f ? esc(f.replace(/\.[^.]+$/, "")) : "—", fm = c.fmap;
+      if (b == "own") { c.own = !c.own; await saveCfg(id); return onCb(id, mid, "font"); }
+      if (b == "del") { const l = await FC().find(fq(id), { projection: { data: 0 } }).toArray(); const f = l[+e]; if (f) { await FC().deleteOne({ _id: f._id }); await refreshRoles(c, id); } return onCb(id, mid, "font"); }
+      if (b == "re") { await refreshRoles(c, id); return onCb(id, mid, "font"); }
+      if (b == "t") { const f = TFONTS[+e]; if (f) { c.font = f[1]; await saveCfg(id); } return onCb(id, mid, "font"); }
+      const l = (await FC().find(fq(id), { projection: { data: 0 } }).toArray()).map(d => d.meta), nm = f => f ? esc(f.replace(/^\d+:/, "").replace(/\.[^.]+$/, "")) : "—", fm = c.fmap;
       const lines = l.map((f, i) => `${i + 1}. ${esc(f.family)} (${f.weight}${f.italic ? ", italic" : ""}) ${f.ok ? "✅" : "⚠️ " + (f.err ? "o'qib bo'lmadi" : f.miss ? "yetishmaydi: " + esc(f.miss.slice(0, 12)) : "oʻ/gʻ belgisi yo'q")}`).join("\n") || "hali font yuklanmagan";
       const txt = `🔤 <b>Fontlar</b>\n\n${lines}\n\nBot tanlagan variantlar:\n💬 Suhbat: <b>${nm(fm.dialog)}</b>\n📢 Qichqiriq: <b>${nm(fm.shout)}</b>\n🖥 Tizim oynasi: <b>${nm(fm.system)}</b>\n💭 Ichki ovoz/rivoyat: <b>${nm(fm.narration)}</b>\n\nMening fontlarim: ${c.own ? "✅ yoqilgan" : "❌ o'chiq"} (o'chiq bo'lsa Torii shrifti: <b>${esc(c.font)}</b>)`;
       return show(id, mid, txt, [[B("➕ Font yuklash", "font:add"), B("🔄 Qayta tanlash", "font:re")], [B((c.own ? "✅" : "❌") + " Mening fontlarim", "font:own")], ...l.map((f, i) => [B(`🗑 ${i + 1}. ${f.family.slice(0, 24)}`, "font:del:" + i)]), TFONTS.map((f, i) => B((c.font == f[1] ? "✅ " : "") + f[0], "font:t:" + i)).slice(0, 3), TFONTS.map((f, i) => B((c.font == f[1] ? "✅ " : "") + f[0], "font:t:" + i)).slice(3), back]);
@@ -354,9 +366,8 @@ module.exports = function (X) {
   const collectText = (s, c) => `🌐 <b>Tarjima</b> · ${PROV[c.engine]}\nTuri: <b>${s.type == "manga" ? "📚 Manga" : "📜 Manhwa/Manhua"}</b> — ${s.type == "manga" ? `sahifalar ${c.opt.merge} tagacha birlashtirib tarjima qilinadi (kredit tejaladi), keyin o'z joyiga kesiladi` : "uzun sahifalar alohida tarjima qilinadi"}.\n\nPDF yoki rasmlarni (JPG, PNG, WEBP) yuboring. Har bir PDF alohida bob bo'ladi, ketma-ket rasmlar esa bitta bob.\nTayyor bo'lgach «▶️ Boshlash» ni bosing.`;
   const collectKb = s => [[B((s.type == "manga" ? "✅ " : "") + "📚 Manga", "type:manga"), B((s.type == "manhwa" ? "✅ " : "") + "📜 Manhwa", "type:manhwa")], [B("▶️ Boshlash", "go"), B("🗑 Tozalash", "clr")], [B("✖️ Bekor qilish", "x")]];
   async function startCollect(id) {
-    const c = await cfg(); if (!c.keys.torii.length) return say(id, "Avval Torii API kalitini kiriting: /tarjima_sozlash → API kalitlar");
+    const c = await cfg(id); if (!c.keys.torii.length) return say(id, "Avval Torii API kalitini kiriting: /tarjima_sozlash → API kalitlar");
     if (c.engine != "torii" && !c.keys[c.engine].length) return say(id, `${PROV[c.engine]} kaliti yo'q. /tarjima_sozlash orqali kiriting yoki tarjimonni almashtiring.`);
-    if (RUN) return say(id, "Hozir boshqa tarjima ketmoqda, tugashini kuting.");
     const s = { kind: "collect", files: [], type: c.type || "manhwa" }; ST.set(id, s);
     return tg("sendMessage", { chat_id: id, text: collectText(s, c), parse_mode: "HTML", reply_markup: { inline_keyboard: collectKb(s) } });
   }
@@ -365,17 +376,18 @@ module.exports = function (X) {
     if (q) {
       if (!/^tr:/.test(q.data || "")) return false;
       tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {});
-      const id = q.message && q.message.chat.id; if (!id || !ADMINS.has(String(q.from.id))) return true;
-      await onCb(id, q.message.message_id, q.data.slice(3)).catch(e => (console.error("tr cb:", e), say(id, "Xato: " + esc(e.message)))); return true;
+      const id = q.message && q.message.chat.id; if (!id) return true; const lv = await X.access(q.from.id); if (!lv) return true;
+      await onCb(id, q.message.message_id, q.data.slice(3), lv).catch(e => (console.error("tr cb:", e), say(id, "Xato: " + esc(e.message)))); return true;
     }
-    const m = u.message; if (!m || m.chat.type !== "private" || !m.from || !ADMINS.has(String(m.from.id))) return false;
-    const id = m.chat.id, text = (m.text || "").trim(), st = ST.get(id);
+    const m = u.message; if (!m || m.chat.type !== "private" || !m.from) return false;
+    const id = m.chat.id, text = (m.text || "").trim(), st = ST.get(id), lv = await X.access(m.from.id);
+    if (!lv) { if (/^\/tarjima(_sozlash)?(@\w+)?\s*$/i.test(text)) { await say(id, await X.denied(m.from.id)); return true; } return false; }
     if (/^\/tarjima_sozlash/i.test(text)) { ST.delete(id); await mainMenu(id); return true; }
     if (/^\/tarjima(@\w+)?\s*$/i.test(text)) { await startCollect(id); return true; }
-    if (/^\/(start|cancel)/i.test(text)) { if (st && st.kind != "run") ST.delete(id); return false; }
+    if (/^\/(start|cancel|xabar|menyu|menu|yuklash|yordam|help)\b/i.test(text)) { if (st && st.kind != "run") ST.delete(id); return false; } // boshqa jarayon boshlanganda tarjima uchun fayl yig'ish to'xtatiladi
     if (!st) return false;
     if (text.startsWith("/")) { if (st.kind != "collect" && st.kind != "run") ST.delete(id); return false; } // boshqa buyruqlar asosiy botga o'tadi
-    const c = await cfg();
+    const c = await cfg(id);
     if (st.kind == "run") { if (m.document || m.photo) { await say(id, "Tarjima ketmoqda, tugashini kuting."); return true; } return false; }
     if (st.kind == "collect") {
       const d = m.document, isPdf = d && (/pdf/i.test(d.mime_type || "") || /\.pdf$/i.test(d.file_name || "")), isImg = m.photo || (d && (/^image\//i.test(d.mime_type || "") || /\.(jpe?g|png|webp)$/i.test(d.file_name || "")));
@@ -386,30 +398,32 @@ module.exports = function (X) {
     if (st.kind == "font") {
       const d = m.document; if (!d) return !!text ? (await say(id, "Font faylini (.ttf/.otf) hujjat qilib yuboring."), true) : false;
       if (!/\.(ttf|otf)$/i.test(d.file_name || "")) { await say(id, "Faqat .ttf yoki .otf font qabul qilinadi."); return true; }
-      if ((d.file_size || 0) > 8 * 1048576) { await say(id, "Font 8 MB dan kichik bo'lishi kerak."); return true; }
-      if (await FC().countDocuments() >= 12) { await say(id, "Fontlar soni 12 tadan oshmasin. Avval keraksizini o'chiring."); return true; }
-      const buf = await dl(d.file_id), meta = analyze(buf, d.file_name);
-      await FC().replaceOne({ _id: d.file_name }, { _id: d.file_name, data: buf, meta }, { upsert: true }); await refreshRoles(c);
-      const fm = c.fmap, nm = f => f ? esc(f.replace(/\.[^.]+$/, "")) : "—";
+      const adm = ADMINS.has(String(id)), maxMb = adm ? 8 : 3, maxN = adm ? 12 : 3;
+      if ((d.file_size || 0) > maxMb * 1048576) { await say(id, `Font ${maxMb} MB dan kichik bo'lishi kerak.`); return true; }
+      if (await FC().countDocuments(fq(id)) >= maxN) { await say(id, `Fontlar soni ${maxN} tadan oshmasin. Avval keraksizini o'chiring.`); return true; }
+      const buf = await dl(d.file_id), meta = analyze(buf, d.file_name), fid = id + ":" + d.file_name; meta.file = fid;
+      await FC().replaceOne({ _id: fid }, { _id: fid, owner: id, data: buf, meta }, { upsert: true }); await refreshRoles(c, id);
+      const fm = c.fmap, nm = f => f ? esc(f.replace(/^\d+:/, "").replace(/\.[^.]+$/, "")) : "—";
       await say(id, `${meta.ok ? "✅" : "⚠️"} <b>${esc(meta.family)}</b> qo'shildi${meta.ok ? "" : meta.err ? " (o'qib bo'lmadi)" : meta.miss ? ` — yetishmaydigan belgilar: <code>${esc(meta.miss.slice(0, 20))}</code>` : " — oʻ/gʻ uchun belgi topilmadi"}\n\n💬 Suhbat: <b>${nm(fm.dialog)}</b>\n📢 Qichqiriq: <b>${nm(fm.shout)}</b>\n🖥 Tizim: <b>${nm(fm.system)}</b>\n💭 Rivoyat: <b>${nm(fm.narration)}</b>`, [[B("⬅️ Fontlar", "font")]]); return true;
     }
     if (!text) return false;
     if (st.kind == "key") {
       tg("deleteMessage", { chat_id: id, message_id: m.message_id }).catch(() => {});
       const k = text.replace(/\s+/g, ""); if (k.length < 8) { await say(id, "Kalit juda qisqa. Qaytadan yuboring."); return true; }
-      if (!c.keys[st.p].includes(k)) c.keys[st.p].push(k); await saveCfg(); ST.delete(id); await say(id, `✅ ${PROV[st.p]} kaliti qo'shildi: <code>${esc(mask(k))}</code>`); await onCb(id, null, "keys:" + st.p); return true;
+      if (!c.keys[st.p].includes(k)) c.keys[st.p].push(k); await saveCfg(id); ST.delete(id); await say(id, `✅ ${PROV[st.p]} kaliti qo'shildi: <code>${esc(mask(k))}</code>`); await onCb(id, null, "keys:" + st.p); return true;
     }
-    if (st.kind == "model") { c.models[st.p] = text.slice(0, 120); await saveCfg(); ST.delete(id); await say(id, `✅ ${PROV[st.p]} modeli: <code>${esc(c.models[st.p])}</code>`); await onCb(id, null, "model"); return true; }
-    if (st.kind == "prompt") { if (text.length > 2000) { await say(id, `Prompt ${text.length} belgi, 2000 dan oshmasin.`); return true; } c.prompt = text; await saveCfg(); ST.delete(id); await say(id, "✅ Prompt yangilandi."); await onCb(id, null, "prompt"); return true; }
-    if (st.kind == "gl") { c.glossary = text.slice(0, 8000); await saveCfg(); ST.delete(id); await say(id, `✅ Lug'at saqlandi: ${glossJson(c.glossary).length} ta yozuv.`); await onCb(id, null, "gl"); return true; }
+    if (st.kind == "model") { c.models[st.p] = text.slice(0, 120); await saveCfg(id); ST.delete(id); await say(id, `✅ ${PROV[st.p]} modeli: <code>${esc(c.models[st.p])}</code>`); await onCb(id, null, "model"); return true; }
+    if (st.kind == "prompt") { if (text.length > 2000) { await say(id, `Prompt ${text.length} belgi, 2000 dan oshmasin.`); return true; } c.prompt = text; await saveCfg(id); ST.delete(id); await say(id, "✅ Prompt yangilandi."); await onCb(id, null, "prompt"); return true; }
+    if (st.kind == "gl") { c.glossary = text.slice(0, 8000); await saveCfg(id); ST.delete(id); await say(id, `✅ Lug'at saqlandi: ${glossJson(c.glossary).length} ta yozuv.`); await onCb(id, null, "gl"); return true; }
     return false;
   }
   async function restoreJobs() {
-    for (const d of await C.find({ _id: { $regex: "^trjob:" } }).toArray()) {
-      const id = Number(d._id.slice(6)); if (RUN || ST.has(id)) continue;
-      ST.set(id, { kind: "run" }); say(id, "♻️ Server yangilandi. Tarjima to'xtagan joyidan davom ettiriladi (tugallanmagan bob boshidan qayta boshlanadi)."); runJob(id, { files: d.files, from: d.from || 0, ctx: d.ctx, type: d.type });
+    for (const d of (await C.find({ _id: { $regex: "^trjob:" } }).toArray()).sort((x, y) => (x.at || 0) - (y.at || 0))) {
+      const id = Number(d._id.slice(6)); if (ST.has(id) || Q.some(x => x.id == id) || (CUR && CUR.id == id)) continue;
+      ST.set(id, { kind: "run" }); say(id, "♻️ Server yangilandi. Tarjima to'xtagan joyidan davom ettiriladi (tugallanmagan bob boshidan qayta boshlanadi)."); Q.push({ id, job: { files: d.files, from: d.from || 0, ctx: d.ctx, type: d.type } });
     }
+    pump();
   }
   setTimeout(() => restoreJobs().catch(e => console.error("restoreJobs:", e.message)), +process.env.RESTORE_DELAY_MS || 25000);
-  return { handle, _t: { PdfOut, analyze, roles, typeset, glossJson, torii, cfg } };
+  return { handle, menu: id => mainMenu(id), _t: { PdfOut, analyze, roles, typeset, glossJson, torii, cfg } };
 };
