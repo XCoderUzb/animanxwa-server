@@ -35,7 +35,7 @@ const verify = t => { try { const [b, s] = String(t).split("."); const e = crypt
 const same = (a, b) => crypto.timingSafeEqual(crypto.createHash("sha256").update(String(a)).digest(), crypto.createHash("sha256").update(String(b)).digest());
 const admTr = lvl => async (q, r, n) => { // admin yoki faol tarjimon (akkaunt tokeni bilan)
   const t = verify((q.headers.authorization || "").replace(/^Bearer /, "")); if (t && t.lvl >= lvl) return n();
-  const g = gsess(q); if (g && g.g) { const a = await G.findOne({ _id: g.g }); if (a && a.tr && a.tr.until > Date.now()) { q.tr = a; return n(); } }
+  const g = gsess(q); if (g && g.g) { const a = await G.findOne({ _id: g.g }); if (a && a.tr && a.tr.until > Date.now() && !a.trban) { q.tr = a; return n(); } }
   r.status(401).json({ error: "Faqat admin yoki faol tarjimon" });
 };
 const ownTr = async (q, r, n) => { // tarjimon faqat o'z mangalarini o'zgartira oladi
@@ -90,9 +90,36 @@ const acct = async (q, r) => { const t = gsess(q); if (!t || !t.g) { r.status(40
 const winfo = (a, L) => ({ aid: a._id, bal: wbal(L.w), f: L.w.f, p: L.w.p, avail: L.avail, left: L.left, burned: L.burned, sub: a.sub && a.sub.until > Date.now() ? { until: a.sub.until, cap: a.sub.cap || 0, used: (a.sub.d === L.c ? (a.sub.ids || []).length : 0) } : null, tr: a.tr && a.tr.until > Date.now() ? { until: a.tr.until, earn: (a.trs && a.trs.earn) || 0, unl: (a.trs && a.trs.unl) || 0 } : null, cfg: { start: L.cfg.start, vip: L.cfg.vip, day: L.cfg.day, ten: L.cfg.ten, tr: L.cfg.tr, cap: L.cfg.cap, cap10: L.cfg.cap10, overCap: L.cfg.overCap, share: L.cfg.share, maxDay: L.cfg.maxDay, tariffs: L.cfg.tariffs } });
 app.get("/api/coins", wrap(async (q, r) => { const a = await acct(q, r); if (!a) return; const L = await wload(a); await wsave(a, L.w); r.set("Cache-Control", "no-store").json(winfo(a, L)); }));
 app.get("/api/coin/cfg", wrap(async (q, r) => { const c = await ccfg(); r.json({ start: c.start, vip: c.vip, day: c.day, ten: c.ten, tr: c.tr, cap: c.cap, cap10: c.cap10, overCap: c.overCap, share: c.share, tariffs: c.tariffs }); }));
+// ================= TELEGRAM MINI APP (bot orqali o'qish) =================
+const MINI_TOKEN = () => process.env.MINI_BOT_TOKEN || process.env.BOT_TOKEN || "";
+const tgInit = init => { // Telegram initData imzosini tekshiradi (soxta so'rovdan himoya)
+  const tk = MINI_TOKEN(), p = new URLSearchParams(String(init || "")), hash = p.get("hash"); if (!tk || !hash) return null; p.delete("hash");
+  const dcs = [...p.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, v]) => k + "=" + v).join("\n");
+  const sk = crypto.createHmac("sha256", "WebAppData").update(tk).digest(), h = crypto.createHmac("sha256", sk).update(dcs).digest("hex");
+  if (h.length !== hash.length || !crypto.timingSafeEqual(Buffer.from(h), Buffer.from(hash))) return null;
+  if (Date.now() / 1000 - (+p.get("auth_date") || 0) > 86400) return null;
+  try { return JSON.parse(p.get("user") || "null"); } catch (e) { return null; }
+};
+app.post("/api/mini/auth", wrap(async (q, r) => {
+  const u = tgInit((q.body || {}).initData); if (!u || !u.id) return r.status(401).json({ error: "Telegram tasdiqlamadi" });
+  const sub = "tg" + u.id, name = [u.first_name, u.last_name].filter(Boolean).join(" ") || u.username || "Foydalanuvchi";
+  await G.updateOne({ _id: sub }, { $setOnInsert: { name, tg: u.id, username: u.username || "", email: "", at: Date.now(), first: Date.now() } }, { upsert: true }); // ilovadagi Telegram kirish bilan bir xil akkaunt
+  const a = await G.findOne({ _id: sub });
+  r.set("Cache-Control", "no-store").json({ token: sign({ g: a._id, bd: a.bd || null, exp: Date.now() + 7 * 864e5 }), user: { name: a.name, picture: a.picture || "", tr: !!(a.tr && a.tr.until > Date.now() && !a.trban) } });
+}));
+app.get("/api/mini/manga", wrap(async (q, r) => { // bitta manga: ma'lumot, boblar ro'yxati va shu foydalanuvchining o'qish joyi
+  const id = +q.query.id || 0, t = str(q.query.t, 12).toLowerCase(), sl = str(q.query.s, 120).toLowerCase();
+  let mg = id ? await M.findOne({ _id: id }) : null;
+  if (!mg && sl) { const l = await M.find({}, { projection: { title: 1, type: 1 } }).toArray(); const f = l.find(x => (!t || String(x.type).toLowerCase() == t) && slug(x.title) == sl) || l.find(x => slug(x.title) == sl); if (f) mg = await M.findOne({ _id: f._id }); }
+  if (!mg) return r.status(404).json({ error: "Manga topilmadi" });
+  if (mg.age >= 18 && !(viewer(q) >= 18)) return r.status(403).json({ error: "Bu manga 18+. AniManxwa ilovasida tug'ilgan sanangizni kiriting", need: "age", title: mg.title });
+  const cs = [...(mg.chapters || [])].sort((a, b) => a.num - b.num).map(c => ({ id: c.id, num: c.num, title: c.title || "", vip: c.vip ? 1 : 0 })); let prog = null;
+  const gs = gsess(q); if (gs && gs.g) { const a = await G.findOne({ _id: gs.g }, { projection: { data: 1 } }), rc = a && a.data && a.data.rc && a.data.rc[mg._id]; if (rc) { let best = null; for (const k in rc) if (!best || (rc[k].t || 0) > (best.t || 0)) best = { cid: +k, ...rc[k] }; prog = best; } }
+  r.set("Cache-Control", "no-store").json({ id: mg._id, title: mg.title, type: mg.type, cover: mg.cover || "", desc: mg.desc || "", genres: mg.genres || [], status: mg.status || "", author: mg.author || "", age: mg.age || 0, chapters: cs, free: FREE, prog });
+}));
 app.get("/api/tr/mine", wrap(async (q, r) => { // tarjimonning o'z mangalari va daromadi
   const a = await acct(q, r); if (!a) return; const l = await M.find({ owner: a._id }, { projection: { title: 1 } }).toArray();
-  r.set("Cache-Control", "no-store").json({ ids: l.map(m => m._id), aid: a._id, active: !!(a.tr && a.tr.until > Date.now()), earn: (a.trs && a.trs.earn) || 0, unl: (a.trs && a.trs.unl) || 0 });
+  r.set("Cache-Control", "no-store").json({ ids: l.map(m => m._id), aid: a._id, active: !!(a.tr && a.tr.until > Date.now() && !a.trban), earn: (a.trs && a.trs.earn) || 0, unl: (a.trs && a.trs.unl) || 0 });
 }));
 app.post("/api/coins/claim", wrap(async (q, r) => { const a = await acct(q, r); if (!a) return; const L = await wload(a), n = L.avail; L.w.f += n; L.w.cl += n; await wsave(a, L.w); r.json({ got: n, ...winfo(a, { ...L, avail: 0 }) }); }));
 app.post("/api/coins/buy", wrap(async (q, r) => { // tangaga obuna yoki tarjimonlik sotib olish
@@ -528,7 +555,9 @@ app.post("/api/admin/pushtest", adm(1), wrap(async (q, r) => {
 }));
 
 // --- bildirishnomalar: qo'lda (admin) va avtomatik (saqlangan mangaga yangi bob) ---
+let chapterHook = null; // bot.js ulangach to'ldiriladi: kanal/guruh postlari uchun
 const notifyChapter = (mg, ch) => {
+  if (chapterHook) try { chapterHook(mg, ch); } catch (e) { console.error("chapterHook:", e.message); }
   N.insertOne({ at: Date.now(), kind: "chap", to: "saved", mid: mg._id, title: mg.title, type: mg.type, num: ch.num }).catch(e => console.error("notif:", e.message));
   pushSaved(mg._id, { title: mg.title, body: `${mg.type}ni yangi bobi chiqdi · ${ch.num}-bob chiqdi ✓`, image: /^https?:/.test(mg.cover || "") ? mg.cover : "", url: `animanxwa://${mg.type.toLowerCase()}/${slug(mg.title) || mg._id}/${ch.num}` }).catch(e => console.error("push:", e.message));
 };
@@ -629,7 +658,7 @@ MongoClient.connect(MONGODB_URI).then(async c => {
   const d = c.db("animanxwa"); M = d.collection("manga"); P = d.collection("pages"); C = d.collection("cfg"); N = d.collection("notif"); D = d.collection("dev"); R = d.collection("rates"); A = d.collection("ads"); U = d.collection("users"); S = d.collection("sites"); SM = d.collection("smanga"); SP = d.collection("spages"); SR = d.collection("srates"); L = d.collection("rlog"); G = d.collection("acc"); GC = d.collection("acode"); CM = d.collection("cmt"); RL = d.collection("reels"); CM.createIndex({ m: 1, c: 1, at: -1 }).catch(() => {}); CM.createIndex({ r: 1, at: -1 }).catch(() => {}); GC.createIndex({ at: 1 }, { expireAfterSeconds: 900 }).catch(() => {}); L.createIndex({ d: 1 }, { expireAfterSeconds: 34000000 }).catch(() => {});
   try { await C.updateOne({ _id: "sinov" }, { $set: { t: Date.now() } }, { upsert: true }); await C.deleteOne({ _id: "sinov" }); console.log("MongoDB yozish sinovi: OK"); }
   catch (e) { console.error("MongoDB yozish sinovi XATO. Atlas > Database Access > foydalanuvchiga 'Read and write to any database' huquqini bering:", e.message); }
-  try { require("./bot")({ app, M, P, bz, notifyChapter, D, C, G, db: d, store }); } catch (e) { console.error("Bot yuklanmadi (API ishlayveradi):", e.message); }
+  try { const bt = require("./bot")({ app, M, P, bz, notifyChapter, D, C, G, db: d, store }); if (bt && bt.onChapter) chapterHook = bt.onChapter; } catch (e) { console.error("Bot yuklanmadi (API ishlayveradi):", e.message); }
   let lastCoinPush = "";
   setInterval(async () => { // har soat boshida (Toshkent vaqti) eslatma; soat 9:00 da "bir soatdan keyin yonadi" ogohlantirishi
     try {

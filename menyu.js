@@ -3,7 +3,7 @@
 const crypto = require("crypto");
 
 module.exports = function (X) {
-  const { tg, say, esc, ADMINS, C, db, M, P, sharp, dl, up, bz, slug, reset, beginUpload, uploader, isTr, accOf, getPolicy } = X;
+  const { tg, say, esc, ADMINS, C, db, M, P, sharp, dl, up, bz, slug, reset, beginUpload, uploader, isTr, accOf, getPolicy, loader, kanal } = X;
   const TU = db.collection("tgusers"), ACC = db.collection("acc");
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const B = (t, d) => ({ text: t, callback_data: d }), U = (t, u) => ({ text: t, url: u });
@@ -24,7 +24,7 @@ module.exports = function (X) {
     for (let i = 0; i < L.length; i += 3) rows.push(L.slice(i, i + 3).map(x => U(x.t, x.u)));
     rows.push([B("👤 Profilim", "m:me"), up_ ? B("📤 Manga yuklash", "m:up") : B("🎓 Tarjimon bo'lish", "m:become")]);
     if (await X.tarjimaAccess(uid)) rows.push([B("🌐 Tarjima", "m:tr")]);
-    if (adm) rows.push([B("📣 Bildirishnoma", "m:bc"), B("🖼 Menyu sozlash", "m:cfg")]);
+    if (adm) { rows.push([B("📣 Bildirishnoma", "m:bc"), B("📡 Kanallar", "k:main")]); rows.push([B("🖼 Menyu sozlash", "m:cfg")]); }
     return rows;
   }
   async function sendHome(id, from, hint) {
@@ -131,9 +131,9 @@ module.exports = function (X) {
       const id = q.message && q.message.chat.id, from = q.from; if (!id) return true; const adm = ADMINS.has(String(from.id));
       if (d.startsWith("mod:")) { if (adm) await modCb(id, d); return true; }
       if (d == "m:home") { await sendHome(id, from); return true; }
-      if (d == "m:me") { await profile(id, from); return true; }
+      if (d == "m:me") { const done = await loader(id); try { await profile(id, from); } finally { await done(); } return true; }
       if (d == "m:become") { await become(id); return true; }
-      if (d == "m:up") { await uploadMenu(id, from); return true; }
+      if (d == "m:up") { const done = await loader(id); try { await uploadMenu(id, from); } finally { await done(); } return true; }
       if (d == "m:tr") { if (adm || await X.tarjimaAccess(from.id)) await X.tarjima().menu(id); else say(id, await X.tarjimaDenied(from.id)); return true; }
       if (d.startsWith("m:u:")) { const w = await uploader(from.id); const mg = w && !w.admin ? await M.findOne({ _id: +d.slice(4) }) : null; if (!mg || mg.owner !== w.sub) { await say(id, "Bu manga sizniki emas."); return true; } await beginUpload(id, mg, w.sub); return true; }
       if (d == "m:new") { const w = await uploader(from.id); if (!w || w.admin) { await uploadMenu(id, from); return true; } if (await M.countDocuments({ owner: w.sub }) >= MAX_OWN) { await say(id, `Eng ko'pi ${MAX_OWN} ta manga yaratish mumkin.`); return true; } NM.set(id, { step: "title", d: {}, uid: from.id }); await say(id, "➕ <b>Yangi manga</b>\n1/5 Manga nomini yozing:", [[B("✖️ Bekor", "m:nc")]]); return true; }
@@ -159,13 +159,14 @@ module.exports = function (X) {
         const k = d.slice(5);
         if (k == "view") { await sendHome(id, from); return true; }
         if (k == "reset") { await saveMenu({ links: [], photo: "", text: "" }); await say(id, "♻️ Menyu standart holatga qaytdi."); return true; }
-        MS.set(id, k); await say(id, { links: "🔗 Havolalarni yuboring, har qatorda bittadan:\n<code>🌐 Sayt | https://zerion.uz</code>\n<code>📢 Kanal | https://t.me/kanal</code>\n(6 tagacha)", photo: "🖼 Start xabari uchun rasm yuboring.", text: "✏️ Start matnini yuboring (HTML ruxsat: &lt;b&gt;, &lt;i&gt;). Foydalanuvchi ismi uchun <code>{name}</code> yozing. 1000 belgigacha." }[k] || "?"); return true;
+        MS.set(id, k); await say(id, { links: "🔗 Havolalarni yuboring, har qatorda bittadan:\n<code>🌐 Sayt | https://zerion.uz</code>\n<code>📢 Kanal | https://t.me/kanal</code>\n(6 tagacha)", photo: "🖼 Start xabari uchun rasm yuboring.", loading: "⏳ «Yuklanmoqda» o'rniga ko'rsatiladigan <b>stikerni</b> yuboring. Ish tugashi bilan u o'zi o'chadi.", text: "✏️ Start matnini yuboring (HTML ruxsat: &lt;b&gt;, &lt;i&gt;). Foydalanuvchi ismi uchun <code>{name}</code> yozing. 1000 belgigacha." }[k] || "?"); return true;
       }
       return true;
     }
     const m = u.message; if (!m || m.chat.type !== "private" || !m.from) return false;
     const id = m.chat.id, text = (m.text || "").trim(), adm = ADMINS.has(String(m.from.id));
     const sm = /^\/start(?:@\w+)?(?:\s+(\S.*))?$/i.exec(text);
+    if (sm && sm[1] && kanal.isReadPayload(sm[1])) { await TU.updateOne({ _id: id }, { $set: { name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" ") || m.from.username || "", username: m.from.username || "", blocked: false, seen: Date.now() }, $setOnInsert: { first: Date.now() } }, { upsert: true }); await kanal.readerPost(id, m.from, sm[1]); return true; }
     if (sm) { if (sm[1] && /^(L_|Obuna_)/i.test(sm[1])) return false; NM.delete(id); BC.delete(id); MS.delete(id); if (adm) reset(id); await sendHome(id, m.from); return true; }
     if (/^\/(menu|yordam|help)(@\w+)?$/i.test(text)) { await sendHome(id, m.from); return true; }
     if (/^\/yuklash(@\w+)?$/i.test(text)) { await uploadMenu(id, m.from); return true; }
@@ -184,7 +185,8 @@ module.exports = function (X) {
     }
     const ms = MS.get(id);
     if (ms) {
-      if (ms == "photo") { if (!m.photo) { await say(id, "Rasm yuboring."); return true; } await saveMenu({ photo: m.photo[m.photo.length - 1].file_id }); }
+      if (ms == "loading") { if (!m.sticker) { await say(id, "Stiker yuboring."); return true; } await saveMenu({ loading: m.sticker.file_id }); }
+      else if (ms == "photo") { if (!m.photo) { await say(id, "Rasm yuboring."); return true; } await saveMenu({ photo: m.photo[m.photo.length - 1].file_id }); }
       else if (ms == "text") { if (!text || text.length > 1000) { await say(id, "Matn 1 dan 1000 belgigacha bo'lsin."); return true; } await saveMenu({ text }); }
       else if (ms == "links") { const l = text.split("\n").map(x => x.trim()).filter(Boolean).slice(0, 6).map(x => x.split("|").map(y => y.trim())); if (!l.length || l.some(p => p.length < 2 || !p[0] || !isHttp(p[1]))) { await say(id, "Format: <code>Matn | https://havola</code>, har qatorda bittadan."); return true; } await saveMenu({ links: l.map(p => ({ t: p[0].slice(0, 40), u: p[1] })) }); }
       MS.delete(id); await say(id, "✅ Saqlandi. Ko'rish uchun /start"); return true;
@@ -197,7 +199,7 @@ module.exports = function (X) {
   }
   async function cfgMenu(id) {
     const c = await menuCfg(), L = await links();
-    return say(id, `🖼 <b>Start menyusi</b>\nHavolalar: ${L.length ? L.map(x => esc(x.t)).join(", ") : "yo'q"}\nRasm: ${c.photo ? "bor" : "yo'q"} · Matn: ${c.text ? "o'zgartirilgan" : "standart"}`, [[B("🔗 Havolalar", "m:cf:links"), B("🖼 Rasm", "m:cf:photo")], [B("✏️ Matn", "m:cf:text"), B("👁 Ko'rish", "m:cf:view")], [B("♻️ Standart", "m:cf:reset")]]);
+    return say(id, `🖼 <b>Start menyusi</b>\nHavolalar: ${L.length ? L.map(x => esc(x.t)).join(", ") : "yo'q"}\nRasm: ${c.photo ? "bor" : "yo'q"} · Matn: ${c.text ? "o'zgartirilgan" : "standart"} · Loading stikeri: ${c.loading ? "bor" : "yo'q"}`, [[B("🔗 Havolalar", "m:cf:links"), B("🖼 Rasm", "m:cf:photo")], [B("✏️ Matn", "m:cf:text"), B("👁 Ko'rish", "m:cf:view")], [B("⏳ Loading qo'shish", "m:cf:loading"), B("♻️ Standart", "m:cf:reset")]]);
   }
   // server qayta ishga tushsa, yarim qolgan bildirishnoma davom etadi
   setTimeout(async () => { try { for (const d of await C.find({ _id: { $regex: "^bc:" } }).toArray()) bcRun({ _id: d._id.slice(3), admin: d.admin, src: d.src, btns: d.btns || [], ids: d.ids, i: d.i || 0, ok: d.ok || 0, blocked: d.blocked || 0, fail: d.fail || 0 }).catch(() => {}); } catch (e) { console.error("bc restore:", e.message); } }, +process.env.RESTORE_DELAY_MS || 25000);

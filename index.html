@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="referrer" content="no-referrer">
+<title>AniManxwa</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#0b0b0f;--card:#15151c;--line:#24242e;--tx:#ececf1;--mut:#8b8b99;--ac:#ff3b3b;--ac2:#ff6a3b}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+html,body{margin:0;background:var(--bg);color:var(--tx);font-family:-apple-system,"Segoe UI",Roboto,sans-serif}
+body{min-height:100vh;padding-bottom:env(safe-area-inset-bottom)}
+button{font:inherit;color:inherit;border:0;cursor:pointer}
+.top{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:10px;padding:10px 14px;background:rgba(11,11,15,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.logo{font-weight:800;letter-spacing:.3px}.logo b{color:var(--ac)}
+.top .ttl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;color:var(--mut);text-align:right}
+.hero{position:relative;padding:18px 14px 8px;overflow:hidden}
+.hero:before{content:"";position:absolute;inset:-30px;background:var(--cv) center/cover;filter:blur(28px) brightness(.45);transform:scale(1.2)}
+.hero .row{position:relative;display:flex;gap:14px}
+.cover{width:112px;aspect-ratio:2/3;border-radius:12px;background:var(--card) center/cover;box-shadow:0 8px 24px rgba(0,0,0,.5);flex:none}
+.info{min-width:0}.info h1{margin:2px 0 6px;font-size:20px;line-height:1.2}
+.meta{color:#c9c9d3;font-size:13px;margin-bottom:8px}
+.chips{display:flex;flex-wrap:wrap;gap:6px}.chip{padding:3px 9px;border-radius:99px;background:rgba(255,255,255,.1);font-size:12px}
+.act{padding:12px 14px 4px}
+.cta{width:100%;padding:15px;border-radius:14px;background:linear-gradient(135deg,var(--ac),var(--ac2));font-size:17px;font-weight:700;box-shadow:0 6px 20px rgba(255,59,59,.35)}
+.cta:active{transform:scale(.99)}
+.resume{margin:9px 2px 0;text-align:center;color:var(--mut);font-size:13px}.resume b{color:var(--tx)}
+.desc{margin:12px 14px 0;padding:12px;border-radius:12px;background:var(--card);color:#c9c9d3;font-size:14px;line-height:1.45;max-height:84px;overflow:hidden;position:relative}
+.desc.open{max-height:none}.desc:not(.open):after{content:"";position:absolute;left:0;right:0;bottom:0;height:34px;background:linear-gradient(transparent,var(--card))}
+.sec{display:flex;align-items:center;justify-content:space-between;padding:18px 14px 8px;font-weight:700}
+.sec button{background:none;color:var(--mut);font-size:13px}
+.list{padding:0 14px 30px;display:grid;gap:8px}
+.ch{display:flex;align-items:center;justify-content:space-between;padding:13px 14px;border-radius:12px;background:var(--card);border:1px solid var(--line)}
+.ch.cur{border-color:var(--ac)}.ch.read{opacity:.55}
+.ch small{color:var(--mut)}.vip{padding:2px 7px;border-radius:6px;background:#ffcc33;color:#201800;font-size:11px;font-weight:800}
+#reader{display:none}.pg{position:relative;background:#111}
+.pg canvas,.pg img{display:block;width:100%;height:auto;pointer-events:none}
+.foot{display:flex;gap:10px;padding:16px 14px 34px}
+.foot button{flex:1;padding:14px;border-radius:12px;background:var(--card);border:1px solid var(--line);font-weight:600}
+.foot button.pri{background:linear-gradient(135deg,var(--ac),var(--ac2));border:0}
+.msg{margin:60px 24px;text-align:center;color:var(--mut);line-height:1.5}.msg h2{color:var(--tx);margin:0 0 8px}
+.modal{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.7);display:none;align-items:flex-end}
+.modal.on{display:flex}.sheet{width:100%;padding:20px 18px calc(20px + env(safe-area-inset-bottom));border-radius:18px 18px 0 0;background:var(--card)}
+.sheet h3{margin:0 0 6px}.sheet p{color:var(--mut);margin:0 0 14px;line-height:1.4}.sheet .foot{padding:0}
+.spin{margin:80px auto;width:34px;height:34px;border-radius:50%;border:3px solid var(--line);border-top-color:var(--ac);animation:s 1s linear infinite}@keyframes s{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body oncontextmenu="return false">
+<div id="home">
+  <div class="top"><div class="logo">Ani<b>Manxwa</b></div><div class="ttl" id="hTitle"></div></div>
+  <div id="view"><div class="spin"></div></div>
+</div>
+<div id="reader">
+  <div class="top"><button id="rBack" style="background:none;font-size:22px;padding:0 6px">‹</button><div class="logo" id="rTitle" style="font-size:14px"></div><div class="ttl" id="rCh"></div></div>
+  <div id="pages"></div>
+  <div class="foot" id="rFoot"></div>
+</div>
+<div class="modal" id="modal"><div class="sheet" id="sheet"></div></div>
+<script>
+"use strict";
+const TG = window.Telegram && window.Telegram.WebApp;
+if (TG) { try { TG.ready(); TG.expand(); TG.setHeaderColor("#0b0b0f"); TG.setBackgroundColor("#0b0b0f"); TG.disableVerticalSwipes && TG.disableVerticalSwipes(); } catch (e) {} }
+const Q = new URLSearchParams(location.search), API = String(window.MINI_API || Q.get("api") || "").replace(/\/+$/, "");
+const S = { token: "", mg: null, cur: null, f: 0, pages: 0, saved: 0 }, $ = s => document.querySelector(s);
+const LBL = { start: "𝗢'𝗾𝗶𝘀𝗵𝗻𝗶 𝗕𝗼𝘀𝗵𝗹𝗮𝘀𝗵", cont: "𝗗𝗮𝘃𝗼𝗺𝗶𝗻𝗶 𝗼𝗾𝗶𝘀𝗵" };
+const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+async function api(path, opt = {}) {
+  const h = { ...(opt.headers || {}) }; if (S.token) h["x-auth"] = S.token; if (opt.body) h["Content-Type"] = "application/json";
+  const r = await fetch(API + path, { ...opt, headers: h }); let j = {}; try { j = await r.json(); } catch (e) {}
+  if (!r.ok) throw Object.assign(new Error(j.error || "Xato yuz berdi"), { status: r.status, data: j }); return j;
+}
+const msg = (t, d) => { $("#view").innerHTML = `<div class="msg"><h2>${esc(t)}</h2>${esc(d || "")}</div>`; };
+// ---------- boshlash ----------
+async function boot() {
+  const mid = +Q.get("m") || 0, t = Q.get("t"), s = Q.get("s"); if (!API) return msg("Sozlama xatosi", "Server manzili ko'rsatilmagan.");
+  if (!mid && !(t && s)) return msg("Manga ko'rsatilmagan", "Botdagi manga postidan oching.");
+  try { if (TG && TG.initData) { const a = await api("/api/mini/auth", { method: "POST", body: JSON.stringify({ initData: TG.initData }) }); S.token = a.token; } } catch (e) { /* mehmon rejimi: faqat bepul boblar */ }
+  try { S.mg = await api(`/api/mini/manga?${mid ? "id=" + mid : "t=" + encodeURIComponent(t) + "&s=" + encodeURIComponent(s)}`); }
+  catch (e) { return msg(e.status == 403 ? "🔞 18+" : "Topilmadi", e.message); }
+  home();
+}
+function resumeInfo() { // oxirgi o'qilgan bobga qarab: qayerdan davom etish
+  const m = S.mg, p = m.prog; if (!p) return null; const i = m.chapters.findIndex(c => c.id == p.cid); if (i < 0) return null;
+  if (p.d && i + 1 < m.chapters.length) return { c: m.chapters[i + 1], f: 0, note: `<b>${m.chapters[i].num}-bob</b>ni o'qib bo'lgansiz`, i: i + 1 };
+  return { c: m.chapters[i], f: p.d ? 0 : +p.f || 0, note: `Siz <b>${m.chapters[i].num}-bobda</b> to'xtagansiz`, i };
+}
+function home() {
+  const m = S.mg, ri = resumeInfo(), cs = m.chapters; $("#hTitle").textContent = m.type || ""; document.title = m.title;
+  const readIds = new Set(); if (m.prog) for (let i = 0; i < cs.length; i++) { if (cs[i].id == m.prog.cid) break; readIds.add(cs[i].id); }
+  $("#view").innerHTML = `<div class="hero" style="--cv:url('${esc(m.cover)}')"><div class="row"><div class="cover" style="background-image:url('${esc(m.cover)}')"></div><div class="info"><h1>${esc(m.title)}</h1><div class="meta">${esc(m.type)} · ${cs.length} bob${m.status ? " · " + esc(m.status) : ""}${m.author ? "<br>" + esc(m.author) : ""}</div><div class="chips">${(m.genres || []).slice(0, 5).map(g => `<span class="chip">${esc(g)}</span>`).join("")}</div></div></div></div>
+  <div class="act"><button class="cta" id="go">${ri ? LBL.cont : LBL.start}</button>${ri ? `<div class="resume">${ri.note}</div>` : ""}</div>
+  ${m.desc ? `<div class="desc" id="desc">${esc(m.desc)}</div>` : ""}
+  <div class="sec"><span>Boblar (${cs.length})</span><button id="ord">↓ Yangisi tepada</button></div><div class="list" id="list"></div>`;
+  let desc = false; const d = $("#desc"); if (d) d.onclick = () => d.classList.toggle("open");
+  const draw = () => { $("#list").innerHTML = (desc ? [...cs].reverse() : cs).map(c => `<div class="ch${ri && ri.c.id == c.id ? " cur" : ""}${readIds.has(c.id) ? " read" : ""}" data-id="${c.id}"><span>${c.num}-bob ${c.title ? "<small>· " + esc(c.title) + "</small>" : ""}</span>${c.vip ? '<span class="vip">VIP</span>' : ""}</div>`).join(""); };
+  draw(); $("#ord").onclick = () => { desc = !desc; $("#ord").textContent = desc ? "↑ Eskisi tepada" : "↓ Yangisi tepada"; draw(); };
+  $("#list").onclick = e => { const el = e.target.closest(".ch"); if (el) openChapter(cs.find(c => c.id == el.dataset.id), 0); };
+  $("#go").onclick = () => ri ? openChapter(ri.c, ri.f) : openChapter(cs[0], 0);
+  if (!cs.length) { $("#go").disabled = true; $("#go").style.opacity = .5; }
+}
+// ---------- o'qish ----------
+let io = null, scrollT = 0; const URLS = new WeakMap(); // rasm havolalari sahifa elementlarida emas, xotirada saqlanadi
+function show(which) { $("#home").style.display = which == "home" ? "" : "none"; $("#reader").style.display = which == "reader" ? "block" : "none"; if (TG && TG.BackButton) { which == "reader" ? TG.BackButton.show() : TG.BackButton.hide(); } }
+function sheet(html) { $("#sheet").innerHTML = html; $("#modal").classList.add("on"); }
+const closeSheet = () => $("#modal").classList.remove("on");
+async function openChapter(c, f, buy) {
+  if (!c) return; closeSheet(); let j;
+  try { j = await api(`/api/chapter/${S.mg.id}/${c.id}${buy ? "?buy=1" : ""}`); }
+  catch (e) {
+    if (e.status == 402 && e.data.need == "coin") return sheet(`<h3>🔒 VIP bob</h3><p>${esc(e.message)}<br>Balansingiz: <b>${e.data.bal}</b> tanga</p><div class="foot"><button id="no">Yopish</button><button class="pri" id="yes">${e.data.cost} tanga bilan ochish</button></div>`), $("#no").onclick = closeSheet, $("#yes").onclick = () => openChapter(c, f, true), 0;
+    if (e.status == 402) return sheet(`<h3>🪙 Tanga yetarli emas</h3><p>${esc(e.message)}. Tangalarni AniManxwa ilovasidan oling.</p><div class="foot"><button class="pri" id="no">Yopish</button></div>`), $("#no").onclick = closeSheet, 0;
+    return sheet(`<h3>${e.status == 403 ? "🔒 Kirish kerak" : "Xato"}</h3><p>${esc(e.message)}</p><div class="foot"><button class="pri" id="no">Yopish</button></div>`), $("#no").onclick = closeSheet, 0;
+  }
+  S.cur = c; S.f = f || 0; show("reader"); $("#rTitle").textContent = S.mg.title; $("#rCh").textContent = c.num + "-bob";
+  const box = $("#pages"); box.innerHTML = ""; if (io) io.disconnect(); S.pages = (j.pages || []).length; window.scrollTo(0, 0);
+  io = new IntersectionObserver(es => es.forEach(en => { if (en.isIntersecting) { io.unobserve(en.target); loadPage(en.target); } }), { rootMargin: "1400px 0px" });
+  (j.pages || []).forEach(p => { const d = document.createElement("div"); d.className = "pg"; URLS.set(d, p.u); if (p.w && p.h) d.style.aspectRatio = p.w + "/" + p.h; else d.style.minHeight = "320px"; box.appendChild(d); io.observe(d); });
+  const cs = S.mg.chapters, i = cs.findIndex(x => x.id == c.id);
+  $("#rFoot").innerHTML = `<button id="pv"${i > 0 ? "" : " disabled"}>‹ Oldingi</button><button class="pri" id="nx"${i + 1 < cs.length ? "" : " disabled"}>Keyingi ›</button>`;
+  $("#pv").onclick = () => openChapter(cs[i - 1], 0); $("#nx").onclick = () => { saveProg(true, 1); openChapter(cs[i + 1], 0); };
+  if (S.f > 0) setTimeout(() => { const el = (document.scrollingElement || document.documentElement); el.scrollTop = S.f * Math.max(0, el.scrollHeight - innerHeight); }, 450);
+}
+function loadPage(div) { // rasm canvas ga chiziladi: sahifada havola ham, saqlanadigan <img> ham qolmaydi
+  const img = new Image(); img.referrerPolicy = "no-referrer";
+  img.onload = () => {
+    const w = Math.min(img.naturalWidth, 1400), h = Math.round(img.naturalHeight * w / img.naturalWidth);
+    if (h > 15000) { div.appendChild(img); div.style.aspectRatio = img.naturalWidth + "/" + img.naturalHeight; return; } // juda uzun bo'lak: canvas chegarasidan oshadi
+    const cv = document.createElement("canvas"); cv.width = w; cv.height = h; const cx = cv.getContext("2d"); if (cx) cx.drawImage(img, 0, 0, w, h);
+    div.style.aspectRatio = w + "/" + h; div.style.minHeight = ""; div.appendChild(cv); img.onload = null; img.src = "";
+  };
+  img.onerror = () => { div.innerHTML = '<div class="msg" style="margin:30px">Rasm yuklanmadi. <button id="rt" style="background:var(--card);padding:6px 12px;border-radius:8px">Qayta</button></div>'; div.querySelector("#rt").onclick = () => { div.innerHTML = ""; loadPage(div); }; };
+  img.src = URLS.get(div);
+}
+// ---------- o'qish joyini saqlash (ilova bilan umumiy) ----------
+async function saveProg(force, done) {
+  if (!S.token || !S.cur) return; const now = Date.now(); if (!force && now - S.saved < 4000) return; S.saved = now;
+  const d = done || S.f > .97 ? 1 : 0, body = { rc: { [S.mg.id]: { [S.cur.id]: { f: +S.f.toFixed(4), p: Math.round(S.f * S.pages), t: now, d } } } }; if (d) body.read = [S.cur.id];
+  try { await api("/api/auth/data", { method: "PUT", body: JSON.stringify(body) }); S.mg.prog = { cid: S.cur.id, f: S.f, p: body.rc[S.mg.id][S.cur.id].p, t: now, d }; } catch (e) {}
+}
+addEventListener("scroll", () => { if (!S.cur || $("#reader").style.display != "block") return; const el = (document.scrollingElement || document.documentElement); S.f = Math.min(1, Math.max(0, el.scrollTop / Math.max(1, el.scrollHeight - innerHeight))); clearTimeout(scrollT); scrollT = setTimeout(() => saveProg(false), 1200); }, { passive: true });
+document.addEventListener("visibilitychange", () => { if (document.hidden) saveProg(true); });
+function back() { saveProg(true); S.cur = null; show("home"); home(); }
+$("#rBack").onclick = back; if (TG && TG.BackButton) TG.BackButton.onClick(() => { if ($("#modal").classList.contains("on")) closeSheet(); else back(); });
+$("#modal").onclick = e => { if (e.target.id == "modal") closeSheet(); };
+["contextmenu", "dragstart", "selectstart"].forEach(ev => document.addEventListener(ev, e => e.preventDefault()));
+boot();
+</script>
+</body>
+</html>

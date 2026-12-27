@@ -529,9 +529,12 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   let GQ = Promise.resolve(); const gate = fn => { const r = GQ.then(fn); GQ = r.catch(() => {}); return r; }; // fayllarni tayyorlash butun serverda navbat bilan (RAM uchun)
   function beginUpload(id, mg, by) { const old = SS.get(id); if (old) wipe(old); SS.set(id, Object.assign(fresh(), { mg, step: "num", by: by || null })); const f = info(mg); return say(id, f.text, [[{ text: "📚 Ko'p bob", callback_data: "multi" }, { text: "➕ " + f.next, callback_data: "num:" + f.next }]]); }
   const tarjima = require("./tarjima")({ tg, say, esc, ADMINS, C, db, TOKEN, sharp, dl, mtGet, renderPdf, estScale, MT_ON, LIMIT, MAXBIG, memCap, access, denied, getPolicy, setPolicy }); // /tarjima va /tarjima_sozlash
-  const menyu = require("./menyu")({ tg, say, esc, ADMINS, C, db, M, P, sharp, dl, up, bz, slug, reset, beginUpload, uploader, isTr, accOf, getPolicy, tarjimaAccess: access, tarjimaDenied: denied, tarjima: () => tarjima }); // /start menyu, profil, bildirishnoma, tarjimon yuklashi
+  const loader = async id => { const mc = await C.findOne({ _id: "menu" }); if (!mc || !mc.loading) return async () => {}; const r = await tg("sendSticker", { chat_id: id, sticker: mc.loading }).catch(() => null); return async () => { if (r) tg("deleteMessage", { chat_id: id, message_id: r.message_id }).catch(() => {}); }; }; // «yuklanmoqda» stikeri: ish tugashi bilan o'chadi
+  const kanal = require("./kanal")({ tg, say, esc, ADMINS, C, db, M, sharp, TOKEN, slug, accOf, loader }); // kanal/guruh postlari va «Bot orqali o'qish»
+  const menyu = require("./menyu")({ tg, say, esc, ADMINS, C, db, M, P, sharp, dl, up, bz, slug, reset, beginUpload, uploader, isTr, accOf, getPolicy, loader, kanal, tarjimaAccess: access, tarjimaDenied: denied, tarjima: () => tarjima }); // /start menyu, profil, bildirishnoma, tarjimon yuklashi
   async function handle(u) {
     if (await tarjima.handle(u).catch(e => (console.error("tarjima:", e), false))) return;
+    if (await kanal.handle(u).catch(e => (console.error("kanal:", e), false))) return;
     if (await menyu.handle(u).catch(e => (console.error("menyu:", e), false))) return;
     if (await reelLink(u).catch(e => (console.error("reelLink:", e), false))) return;
     if (await reelHandle(u).catch(e => (console.error("reel:", e), false))) return;
@@ -577,4 +580,5 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   if (!base) console.error("RENDER_EXTERNAL_URL topilmadi: Render env ga PUBLIC_URL (server manzili) yozing");
   else tg("setWebhook", { url: base.replace(/\/+$/, "") + "/tg/" + SECRET, secret_token: SECRET, allowed_updates: ["message", "callback_query"] })
     .then(() => { console.log("Telegram webhook o'rnatildi, adminlar:", ADMINS.size); tell("🔄 Bot ishga tushdi ✓ (server qayta yuklangan bo'lishi mumkin; jarayon to'xtagan bo'lsa havolani qayta yuboring)"); }).catch(e => console.error("setWebhook xato:", e.message));
+  return { onChapter: kanal.onChapter }; // server har bir yangi bobdan keyin shuni chaqiradi
 };
