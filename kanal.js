@@ -16,17 +16,30 @@ module.exports = function (X) {
   const save = async () => { const { list, grps, tmpl, gtmpl, rtmpl, btns, gbtns, rbtns, delay, links } = CFG; await C.updateOne({ _id: "chan" }, { $set: { list, grps, tmpl, gtmpl, rtmpl, btns, gbtns, rbtns, delay, links } }, { upsert: true }); };
   let apiBaseCache, apiBaseValue = "", apiBaseCheckedAt = 0;
   const API_CHECK_MS = 600000;
+  const API_CONFIG_URLS = [
+    "https://server.zerion.uz/api.js",
+    "https://xcoderuzb.github.io/AniManxwa-server-config/api.js"
+  ];
+  async function loadApiBase() {
+    let lastError;
+    for (const url of API_CONFIG_URLS) {
+      try {
+        const r = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(5000) });
+        if (!r.ok) throw Error("HTTP " + r.status);
+        const source = await r.text();
+        const match = source.match(/window\.ANIMANXWA_API\s*=\s*["'](https:\/\/[^"']+)["']/);
+        if (!match) throw Error("Markaziy faylda API manzili topilmadi");
+        return match[1].replace(/\/+$/, "");
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw lastError || Error("Markaziy API konfiguratsiyasi topilmadi");
+  }
   const API_BASE = async () => {
     if (!apiBaseCache || Date.now() - apiBaseCheckedAt >= API_CHECK_MS) {
-      apiBaseCache = fetch("https://server.zerion.uz/api.js", { cache: "no-store", signal: AbortSignal.timeout(5000) })
-        .then(async r => {
-          if (!r.ok) throw Error("HTTP " + r.status);
-          const source = await r.text();
-          const match = source.match(/window\.ANIMANXWA_API\s*=\s*["'](https:\/\/[^"']+)["']/);
-          if (!match) throw Error("Markaziy faylda API manzili topilmadi");
-          apiBaseValue = match[1].replace(/\/+$/, "");
-          return apiBaseValue;
-        })
+      apiBaseCache = loadApiBase()
+        .then(url => (apiBaseValue = url))
         .catch(e => {
           console.error("Markaziy API manzili olinmadi:", e.message);
           return apiBaseValue;
