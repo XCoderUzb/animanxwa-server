@@ -14,7 +14,21 @@ module.exports = function (X) {
   let CFG = null;
   async function cfg() { if (CFG) return CFG; const d = DEF(), s = (await C.findOne({ _id: "chan" })) || {}; for (const k of Object.keys(d)) if (s[k] !== undefined) d[k] = (d[k] && typeof d[k] == "object" && !Array.isArray(d[k])) ? { ...d[k], ...s[k] } : s[k]; return CFG = d; }
   const save = async () => { const { list, grps, tmpl, gtmpl, rtmpl, btns, gbtns, rbtns, delay, links } = CFG; await C.updateOne({ _id: "chan" }, { $set: { list, grps, tmpl, gtmpl, rtmpl, btns, gbtns, rbtns, delay, links } }, { upsert: true }); };
-  const API_BASE = () => String(process.env.API_URL || process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
+  let apiBaseCache;
+  const API_BASE = async () => {
+    if (!apiBaseCache) apiBaseCache = fetch("https://server.zerion.uz/api.txt", { signal: AbortSignal.timeout(5000) })
+      .then(async r => {
+        if (!r.ok) throw Error("HTTP " + r.status);
+        const url = (await r.text()).trim();
+        if (!/^https:\/\/[a-z0-9.-]+$/i.test(url)) throw Error("Noto'g'ri API manzili");
+        return url.replace(/\/+$/, "");
+      })
+      .catch(e => {
+        console.error("Markaziy API manzili olinmadi:", e.message);
+        return String(process.env.API_URL || process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
+      });
+    return apiBaseCache;
+  };
   let ME = null; const me = async () => ME || (ME = await tg("getMe").catch(() => ({ id: 0, username: process.env.BOT_USERNAME || "" })));
   const botUser = async () => process.env.BOT_USERNAME || (await me()).username || "";
 
@@ -101,7 +115,7 @@ module.exports = function (X) {
       if (rc) for (const k in rc) if (!last || (rc[k].t || 0) > (last.t || 0)) last = { cid: +k, ...rc[k] };
       const chap = last && (mg.chapters || []).find(x => x.id == last.cid), cont = !!chap;
       const progress = cont ? `\n\n📍 ${chap.done || last.d ? `<b>${chap.num}-bob</b>ni o'qib bo'lgansiz` : `Siz <b>${chap.num}-bobda</b> to'xtagansiz`}` : "";
-      const card = await cardOf(mg, c.rtmpl, c.rbtns, { progress }), mini = (process.env.MINI_URL || c.links.mini || (c.links.reader + "mini/")), api = API_BASE(), rows = [];
+      const card = await cardOf(mg, c.rtmpl, c.rbtns, { progress }), mini = (process.env.MINI_URL || c.links.mini || (c.links.reader + "mini/")), api = await API_BASE(), rows = [];
       if (mini && api) rows.push([{ text: cont ? BTN.cont : BTN.start, web_app: { url: `${mini}${mini.includes("?") ? "&" : "?"}m=${mg._id}&api=${encodeURIComponent(api)}` } }]);
       card.rows = [...rows, ...card.rows];
       return await sendCard(id, mg, card, { protect_content: true }); // xabarni uzatish/saqlash taqiqlanadi
