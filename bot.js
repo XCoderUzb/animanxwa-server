@@ -551,6 +551,16 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       return;
     }
     const m = u.message;
+    // /server: markaziy api.js dan server manzilini qayta o'qiydi va ishlayotganini tekshiradi
+    if (m && m.chat.type === "private" && m.from && ADMINS.has(String(m.from.id)) && /^\/server(@\w+)?\s*$/i.test(m.text || "")) {
+      try {
+        const url = await kanal.refreshApi();
+        let holat;
+        try { const r = await fetch(url + "/", { signal: AbortSignal.timeout(60000) }); holat = r.ok ? "✅ ishlayapti" : "⚠️ xato: HTTP " + r.status; }
+        catch (e) { holat = "❌ javob bermadi: " + e.message; }
+        return say(m.chat.id, `🌐 Server manzili:\n<code>${esc(url)}</code>\n${esc(holat)}`);
+      } catch (e) { return say(m.chat.id, "❌ Manzilni o'qib bo'lmadi: " + esc(e.message)); }
+    }
     if (!m || m.chat.type !== "private" || !m.from) return; const who = await uploader(m.from.id); if (!who) return; // oddiy foydalanuvchiga menyu.js javob beradi
     const id = m.chat.id, text = (m.text || "").trim(), s = sess(id);
     if (s.busy) return say(id, "Jarayon ketmoqda, tugashini kuting...");

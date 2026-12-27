@@ -568,9 +568,10 @@ app.post("/api/admin/pushtest", adm(1), wrap(async (q, r) => {
 }));
 
 // --- bildirishnomalar: qo'lda (admin) va avtomatik (saqlangan mangaga yangi bob) ---
-let chapterHook = null; // bot.js ulangach to'ldiriladi: kanal/guruh postlari uchun
+let db0 = null, chapterHook = null; // bot.js ulangach to'ldiriladi: kanal/guruh postlari uchun
 const notifyChapter = (mg, ch) => {
   if (chapterHook) try { chapterHook(mg, ch); } catch (e) { console.error("chapterHook:", e.message); }
+  else db0.collection("chq").insertOne({ mid: mg._id, ch, at: Date.now() }).catch(e => console.error("navbat:", e.message)); // bot boshqa serverda: kanal posti navbatga
   N.insertOne({ at: Date.now(), kind: "chap", to: "saved", mid: mg._id, title: mg.title, type: mg.type, num: ch.num }).catch(e => console.error("notif:", e.message));
   pushSaved(mg._id, { title: mg.title, body: `${mg.type}ni yangi bobi chiqdi · ${ch.num}-bob chiqdi ✓`, image: /^https?:/.test(mg.cover || "") ? mg.cover : "", url: `animanxwa://${mg.type.toLowerCase()}/${slug(mg.title) || mg._id}/${ch.num}` }).catch(e => console.error("push:", e.message));
 };
@@ -668,15 +669,20 @@ app.delete("/api/s/:slug/manga/:id/chapter/:cid", sauth, own, wrap(async (q, r) 
 
 app.use((e, q, r, n) => r.status(400).json({ error: "Noto'g'ri so'rov" }));
 MongoClient.connect(MONGODB_URI).then(async c => {
-  const d = c.db("animanxwa"); M = d.collection("manga"); P = d.collection("pages"); C = d.collection("cfg"); N = d.collection("notif"); D = d.collection("dev"); R = d.collection("rates"); A = d.collection("ads"); U = d.collection("users"); S = d.collection("sites"); SM = d.collection("smanga"); SP = d.collection("spages"); SR = d.collection("srates"); L = d.collection("rlog"); G = d.collection("acc"); GC = d.collection("acode"); CM = d.collection("cmt"); RL = d.collection("reels"); CM.createIndex({ m: 1, c: 1, at: -1 }).catch(() => {}); CM.createIndex({ r: 1, at: -1 }).catch(() => {}); GC.createIndex({ at: 1 }, { expireAfterSeconds: 900 }).catch(() => {}); L.createIndex({ d: 1 }, { expireAfterSeconds: 34000000 }).catch(() => {});
+  const d = c.db("animanxwa"); db0 = d; M = d.collection("manga"); P = d.collection("pages"); C = d.collection("cfg"); N = d.collection("notif"); D = d.collection("dev"); R = d.collection("rates"); A = d.collection("ads"); U = d.collection("users"); S = d.collection("sites"); SM = d.collection("smanga"); SP = d.collection("spages"); SR = d.collection("srates"); L = d.collection("rlog"); G = d.collection("acc"); GC = d.collection("acode"); CM = d.collection("cmt"); RL = d.collection("reels"); CM.createIndex({ m: 1, c: 1, at: -1 }).catch(() => {}); CM.createIndex({ r: 1, at: -1 }).catch(() => {}); GC.createIndex({ at: 1 }, { expireAfterSeconds: 900 }).catch(() => {}); L.createIndex({ d: 1 }, { expireAfterSeconds: 34000000 }).catch(() => {});
   try { await C.updateOne({ _id: "sinov" }, { $set: { t: Date.now() } }, { upsert: true }); await C.deleteOne({ _id: "sinov" }); console.log("MongoDB yozish sinovi: OK"); }
   catch (e) { console.error("MongoDB yozish sinovi XATO. Atlas > Database Access > foydalanuvchiga 'Read and write to any database' huquqini bering:", e.message); }
   if (BOT_ENABLED) {
     try { const bt = require("./bot")({ app, M, P, bz, notifyChapter, D, C, G, db: d, store }); if (bt && bt.onChapter) chapterHook = bt.onChapter; }
     catch (e) { console.error("Bot yuklanmadi (API ishlayveradi):", e.message); if (BOT_ONLY) process.exit(1); }
   } else console.log("BOT_ENABLED=false: bu xizmatda Telegram bot o'chirilgan");
+  // Render'da qo'shilgan boblarni Railway'dagi bot navbatdan olib, kanallarga joylaydi
+  if (BOT_ONLY && chapterHook) setInterval(async () => {
+    try { let x; while ((x = await d.collection("chq").findOneAndDelete({}))) { const mg = await M.findOne({ _id: x.mid }); if (mg) chapterHook(mg, x.ch); } }
+    catch (e) { console.error("navbat:", e.message); }
+  }, 30000);
   let lastCoinPush = "";
-  setInterval(async () => { // har soat boshida (Toshkent vaqti) eslatma; soat 9:00 da "bir soatdan keyin yonadi" ogohlantirishi
+  if (!BOT_ONLY) setInterval(async () => { // har soat boshida (Toshkent vaqti) eslatma; soat 9:00 da "bir soatdan keyin yonadi" ogohlantirishi
     try {
       const t = new Date(Date.now() + TZ), h = t.getUTCHours(), mi = t.getUTCMinutes(), key = cycOf(Date.now()) + ":" + h; if (mi !== 0 || key === lastCoinPush) return; lastCoinPush = key;
       const cfg = await ccfg(); if (!cfg.serverPush) return; const list = await D.find({ token: { $exists: true, $ne: "" }, cn: { $ne: false } }).project({ token: 1 }).toArray();

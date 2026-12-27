@@ -14,8 +14,7 @@ module.exports = function (X) {
   let CFG = null;
   async function cfg() { if (CFG) return CFG; const d = DEF(), s = (await C.findOne({ _id: "chan" })) || {}; for (const k of Object.keys(d)) if (s[k] !== undefined) d[k] = (d[k] && typeof d[k] == "object" && !Array.isArray(d[k])) ? { ...d[k], ...s[k] } : s[k]; return CFG = d; }
   const save = async () => { const { list, grps, tmpl, gtmpl, rtmpl, btns, gbtns, rbtns, delay, links } = CFG; await C.updateOne({ _id: "chan" }, { $set: { list, grps, tmpl, gtmpl, rtmpl, btns, gbtns, rbtns, delay, links } }, { upsert: true }); };
-  let apiBaseCache, apiBaseValue = "", apiBaseCheckedAt = 0;
-  const API_CHECK_MS = 600000;
+  let apiBaseCache, apiBaseValue = "";
   const API_CONFIG_URLS = [
     "https://server.zerion.uz/api.js",
     "https://xcoderuzb.github.io/AniManxwa-server-config/api.js"
@@ -24,7 +23,7 @@ module.exports = function (X) {
     let lastError;
     for (const url of API_CONFIG_URLS) {
       try {
-        const r = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(5000) });
+        const r = await fetch(url + "?t=" + Date.now(), { cache: "no-store", signal: AbortSignal.timeout(5000) });
         if (!r.ok) throw Error("HTTP " + r.status);
         const source = await r.text();
         const match = source.match(/window\.ANIMANXWA_API\s*=\s*["'](https:\/\/[^"']+)["']/);
@@ -36,19 +35,18 @@ module.exports = function (X) {
     }
     throw lastError || Error("Markaziy API konfiguratsiyasi topilmadi");
   }
+  // Manzil bir marta o'qiladi va saqlanadi. Qayta o'qish faqat /server buyrug'i bilan.
   const API_BASE = async () => {
-    if (!apiBaseCache || Date.now() - apiBaseCheckedAt >= API_CHECK_MS) {
-      apiBaseCache = loadApiBase()
-        .then(url => (apiBaseValue = url))
-        .catch(e => {
-          console.error("Markaziy API manzili olinmadi:", e.message);
-          return apiBaseValue;
-        });
-      apiBaseCheckedAt = Date.now();
-    }
+    if (!apiBaseCache) apiBaseCache = loadApiBase()
+      .then(url => (apiBaseValue = url))
+      .catch(e => { console.error("Markaziy API manzili olinmadi:", e.message); apiBaseCache = null; return apiBaseValue; });
     return apiBaseCache;
   };
-  setInterval(() => { apiBaseCheckedAt = 0; API_BASE().catch(e => console.error("API manzili yangilanmadi:", e.message)); }, API_CHECK_MS);
+  async function refreshApi() {
+    const url = await loadApiBase();
+    apiBaseValue = url; apiBaseCache = Promise.resolve(url);
+    return url;
+  }
   let ME = null; const me = async () => ME || (ME = await tg("getMe").catch(() => ({ id: 0, username: process.env.BOT_USERNAME || "" })));
   const botUser = async () => process.env.BOT_USERNAME || (await me()).username || "";
 
@@ -231,5 +229,5 @@ module.exports = function (X) {
     }
     return false;
   }
-  return { handle, onChapter, readerPost, isReadPayload, cfg, _t: { flush, sweep, findMention, norm, PEND, kbOf, render } };
+  return { handle, onChapter, refreshApi, readerPost, isReadPayload, cfg, _t: { flush, sweep, findMention, norm, PEND, kbOf, render } };
 };
