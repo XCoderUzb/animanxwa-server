@@ -114,7 +114,7 @@ module.exports = function (X) {
     await CH.deleteMany({ at: { $lt: Date.now() - 3 * 864e5 }, delAt: 0 }).catch(() => {}); // eski yozuvlar to'planib qolmasin
   }
   setInterval(() => sweep().catch(e => console.error("sweep:", e.message)), +process.env.KANAL_SWEEP_MS || 60000);
-  setTimeout(async () => { try { await sweep(); for (const d of await C.find({ _id: { $regex: "^cp:" } }).toArray()) { const mid = +d._id.slice(3); if (!PEND.has(mid)) { PEND.set(mid, { nums: new Set(d.nums || []), t0: d.at || Date.now(), timer: setTimeout(() => flush(mid).catch(() => {}), 3000) }); } } } catch (e) { console.error("kanal restore:", e.message); } }, +process.env.RESTORE_DELAY_MS || 25000);
+  setTimeout(async () => { try { await sweep(); if (process.env.LOCAL_BOT === "true") return; for (const d of await C.find({ _id: { $regex: "^cp:" } }).toArray()) { const mid = +d._id.slice(3); if (!PEND.has(mid)) { PEND.set(mid, { nums: new Set(d.nums || []), t0: d.at || Date.now(), timer: setTimeout(() => flush(mid).catch(() => {}), 3000) }); } } } catch (e) { console.error("kanal restore:", e.message); } }, +process.env.RESTORE_DELAY_MS || 25000);
 
   // ---------- Bot orqali o'qish (deep link) ----------
   async function findByPayload(pl) {

@@ -22,12 +22,13 @@ const express = require("express"), cors = require("cors"), crypto = require("cr
 const { MONGODB_URI, ADMIN_PASS_1, ADMIN_PASS_2 } = process.env;
 const IS_RENDER = process.env.RENDER === "true";
 const IS_RAILWAY = !!(process.env.RAILWAY_PUBLIC_DOMAIN || process.env.RAILWAY_STATIC_URL);
-const BOT_ONLY = process.env.BOT_ONLY === "true" || (IS_RAILWAY && process.env.BOT_ONLY !== "false");
-const BOT_ENABLED = process.env.BOT_ENABLED === "true" || (!IS_RENDER && process.env.BOT_ENABLED !== "false");
+const LOCAL_BOT = process.env.LOCAL_BOT === "true"; // kompyuterda ishlaydigan bot (start.bat)
+const BOT_ONLY = LOCAL_BOT || process.env.BOT_ONLY === "true" || (IS_RAILWAY && process.env.BOT_ONLY !== "false");
+const BOT_ENABLED = LOCAL_BOT || process.env.BOT_ENABLED === "true" || (!IS_RENDER && process.env.BOT_ENABLED !== "false");
 const PUBLIC_BASE = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN;
 if (!MONGODB_URI || (!BOT_ONLY && (!ADMIN_PASS_1 || !ADMIN_PASS_2))) { console.error(BOT_ONLY ? "MONGODB_URI kerak" : "MONGODB_URI, ADMIN_PASS_1 va ADMIN_PASS_2 kerak"); process.exit(1); }
 if (BOT_ONLY && BOT_ENABLED && !process.env.BOT_TOKEN) { console.error("BOT_ONLY rejimida BOT_TOKEN kerak"); process.exit(1); }
-if (BOT_ONLY && BOT_ENABLED && !PUBLIC_BASE) { console.error("BOT_ONLY rejimida Railway public domain yoki PUBLIC_URL kerak"); process.exit(1); }
+if (!LOCAL_BOT && BOT_ONLY && BOT_ENABLED && !PUBLIC_BASE) { console.error("BOT_ONLY rejimida Railway public domain yoki PUBLIC_URL kerak"); process.exit(1); }
 const SECRET = process.env.SESSION_SECRET || crypto.createHash("sha256").update(MONGODB_URI + (ADMIN_PASS_2 || "")).digest("hex");
 const app = express(); app.disable("x-powered-by"); app.set("trust proxy", 1); app.use(cors());
 app.use((q, r, n) => {

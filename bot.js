@@ -9,7 +9,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const ADMINS = new Set([...(process.env.TG_ADMINS || "").split(","), "7797502113"].map(s => s.trim()).filter(Boolean));
   const SITE = (process.env.SITE_URL || "").replace(/\/+$/, "");
   const SECRET = crypto.createHash("sha256").update("tg" + TOKEN).digest("hex").slice(0, 32);
-  const API = "https://api.telegram.org/bot" + TOKEN, MAXW = +process.env.MAXW || 1600, WQ = Math.min(100, Math.max(80, +process.env.WEBP_Q || 93)), MAXB = (+process.env.MAXB_KB || 2400) * 1024, EFF = Math.min(6, Math.max(0, +process.env.WEBP_EFFORT || 4)), ENC_PAR = Math.max(1, +process.env.ENC_PAR || 1), UP_PAR = Math.max(1, +process.env.UP_PAR || 5), PDFPX = +process.env.PDF_MAXPX || 16e6, CUT = 1500, LIMIT = 20 * 1024 * 1024;
+  const LOCAL = process.env.LOCAL_BOT === "true";
+  const LOW = Math.min(os.totalmem(), (typeof process.constrainedMemory == "function" && process.constrainedMemory()) || Infinity) < 700 * 1048576; // RAM kam: hammasi bittadan
+  const API = "https://api.telegram.org/bot" + TOKEN, MAXW = +process.env.MAXW || 1600, WQ = Math.min(100, Math.max(80, +process.env.WEBP_Q || 93)), MAXB = (+process.env.MAXB_KB || 2400) * 1024, EFF = Math.min(6, Math.max(0, +process.env.WEBP_EFFORT || 4)), ENC_PAR = Math.max(1, +process.env.ENC_PAR || 1), UP_PAR = Math.max(1, +process.env.UP_PAR || (LOW ? 1 : 5)), PDFPX = +process.env.PDF_MAXPX || 16e6, CUT = 1500, LIMIT = 20 * 1024 * 1024;
   // ---- 2 GB gacha fayl: MTProto (GramJS). Kerak: TG_API_ID va TG_API_HASH (my.telegram.org) ----
   const API_ID = +(process.env.TG_API_ID || process.env.API_ID || 0), API_HASH = process.env.TG_API_HASH || process.env.API_HASH || "", MT_ON = !!(API_ID && API_HASH);
   const memCap = Math.min(os.totalmem(), (typeof process.constrainedMemory == "function" && process.constrainedMemory()) || Infinity);
@@ -551,6 +553,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       return;
     }
     const m = u.message;
+    if (m && m.chat.type === "private" && m.from && ADMINS.has(String(m.from.id)) && /^\/holat(@\w+)?\s*$/i.test(m.text || "")) {
+      return say(m.chat.id, `${LOCAL ? "💻 Kompyuteringiz online" : "☁️ Bot serverda ishlayapti (kompyuter o'chiq)"}\nRAM: ${mb()} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq · Sessiyalar: ${SS.size}`);
+    }
     // /server: markaziy api.js dan server manzilini qayta o'qiydi va ishlayotganini tekshiradi
     if (m && m.chat.type === "private" && m.from && ADMINS.has(String(m.from.id)) && /^\/server(@\w+)?\s*$/i.test(m.text || "")) {
       try {
@@ -588,8 +593,30 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   });
   const rawBase = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN;
   const base = rawBase && (/^https?:\/\//i.test(rawBase) ? rawBase : "https://" + rawBase).replace(/\/+$/, "");
-  if (!base) console.error("Webhook URL topilmadi: PUBLIC_URL, RENDER_EXTERNAL_URL yoki Railway public domain kerak");
-  else tg("setWebhook", { url: base.replace(/\/+$/, "") + "/tg/" + SECRET, secret_token: SECRET, allowed_updates: ["message", "callback_query"] })
-    .then(() => { console.log("Telegram webhook o'rnatildi, adminlar:", ADMINS.size); tell("🔄 Bot ishga tushdi ✓ (server qayta yuklangan bo'lishi mumkin; jarayon to'xtagan bo'lsa havolani qayta yuboring)"); }).catch(e => console.error("setWebhook xato:", e.message));
+  const hook = () => tg("setWebhook", { url: base + "/tg/" + SECRET, secret_token: SECRET, allowed_updates: ["message", "callback_query"] });
+  const pcOnline = async () => { const p = await C.findOne({ _id: "pc" }); return !!p && Date.now() - p.at < 90000; };
+  if (LOCAL) {
+    // Kompyuter rejimi: webhook o'chiriladi, xabarlar getUpdates orqali olinadi. Server "pc" belgisiga qarab kutib turadi.
+    const beat = () => C.updateOne({ _id: "pc" }, { $set: { at: Date.now() } }, { upsert: true }).catch(e => console.error("pc:", e.message));
+    (async () => {
+      await beat(); setInterval(beat, 20000);
+      process.once("SIGINT", () => C.deleteOne({ _id: "pc" }).finally(() => process.exit(0)));
+      let offset = 0, started = false;
+      for (;;) {
+        try {
+          if (!started) { await tg("deleteWebhook"); started = true; tell("💻 Kompyuteringiz online"); console.log("Kompyuter rejimi ishga tushdi"); }
+          for (const u of await tg("getUpdates", { offset, timeout: 30, allowed_updates: ["message", "callback_query"] })) { offset = u.update_id + 1; handle(u).catch(e => console.error("bot:", e)); }
+        } catch (e) {
+          console.error("getUpdates:", e.message); if (/webhook/i.test(e.message)) started = false; // server webhookni qaytarib olgan bo'lsa
+          await new Promise(r => setTimeout(r, 5000));
+        }
+      }
+    })();
+  } else if (!base) console.error("Webhook URL topilmadi: PUBLIC_URL, RENDER_EXTERNAL_URL yoki Railway public domain kerak");
+  else {
+    pcOnline().then(async on => { if (on) return; await hook(); console.log("Telegram webhook o'rnatildi, adminlar:", ADMINS.size); tell("🔄 Bot ishga tushdi ✓ (server qayta yuklangan bo'lishi mumkin; jarayon to'xtagan bo'lsa havolani qayta yuboring)"); }).catch(e => console.error("setWebhook xato:", e.message));
+    // kompyuter o'chsa, botni serverga qaytaradi
+    setInterval(async () => { try { if (await pcOnline()) return; const w = await tg("getWebhookInfo"); if (!w.url) { await hook(); tell("☁️ Kompyuter o'chdi, bot yana serverda"); } } catch (e) { console.error("webhook qaytarish:", e.message); } }, 60000);
+  }
   return { onChapter: kanal.onChapter }; // server har bir yangi bobdan keyin shuni chaqiradi
 };

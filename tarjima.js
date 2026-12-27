@@ -258,7 +258,7 @@ module.exports = function (X) {
           const spread = sw / sh > 1.1 || sh / sw > 3; // keng (yoyilma) yoki juda uzun sahifa birlashtirilmaydi
           const p = await rgbOf(src, spread ? Math.min(sw, WMAX * 2) : W); p.n = n;
           if (spread) { await flush(); await runGroup([p], p.w); return; }
-          const maxP = R.noMerge ? 1 : Math.max(1, c.opt.merge || 5);
+          const maxP = R.noMerge || memCap < 700 * 1048576 ? 1 : Math.max(1, c.opt.merge || 5);
           if (grp.length && (grp.length >= maxP || grpPx + p.w * p.h > MERGE_PX)) await flush();
           grp.push(p); grpPx += p.w * p.h; if (grp.length >= maxP) await flush();
         };
