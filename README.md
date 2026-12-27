@@ -4,7 +4,8 @@
 
 Deploy this repository as a Render Web Service with `npm install` and `npm start`.
 Required environment: `MONGODB_URI`, `ADMIN_PASS_1`, `ADMIN_PASS_2`.
-Set `BOT_ENABLED=false` so Telegram bot work does not consume Render memory.
+On Render, the bot is disabled by default so its work does not consume API memory.
+Set `BOT_ENABLED=true` only if you explicitly want the bot on Render.
 Keep the API URL in the central config repository; it should point to this Render service.
 
 ## Railway bot worker
@@ -20,6 +21,7 @@ Deploy the same repository as a separate Railway service with `npm install` and
 - `TG_API_ID` and `TG_API_HASH` (optional; large Telegram uploads)
 - R2 and Cloudinary environment variables used by bot uploads (as applicable)
 
-Railway's `PORT` and `RAILWAY_PUBLIC_DOMAIN` are detected automatically. In
-`BOT_ONLY` mode, only `/health` and the Telegram webhook are publicly reachable;
-API requests remain on Render. Admin passwords are not needed by this service.
+When Railway provides `RAILWAY_PUBLIC_DOMAIN` or `RAILWAY_STATIC_URL`, bot-only
+mode is enabled automatically. You can explicitly set `BOT_ONLY=true` as well.
+Only `/health` and the Telegram webhook are publicly reachable; API requests
+remain on Render. Admin passwords are not needed by this service.

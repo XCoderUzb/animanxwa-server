@@ -20,7 +20,10 @@ const mediaDel = async urls => { // bazadan o'chirilgan narsaning fayllarini R2 
 };
 const express = require("express"), cors = require("cors"), crypto = require("crypto"), { MongoClient, ObjectId } = require("mongodb");
 const { MONGODB_URI, ADMIN_PASS_1, ADMIN_PASS_2 } = process.env;
-const BOT_ONLY = process.env.BOT_ONLY === "true", BOT_ENABLED = process.env.BOT_ENABLED !== "false";
+const IS_RENDER = process.env.RENDER === "true";
+const IS_RAILWAY = !!(process.env.RAILWAY_PUBLIC_DOMAIN || process.env.RAILWAY_STATIC_URL);
+const BOT_ONLY = process.env.BOT_ONLY === "true" || (IS_RAILWAY && process.env.BOT_ONLY !== "false");
+const BOT_ENABLED = process.env.BOT_ENABLED === "true" || (!IS_RENDER && process.env.BOT_ENABLED !== "false");
 const PUBLIC_BASE = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN;
 if (!MONGODB_URI || (!BOT_ONLY && (!ADMIN_PASS_1 || !ADMIN_PASS_2))) { console.error(BOT_ONLY ? "MONGODB_URI kerak" : "MONGODB_URI, ADMIN_PASS_1 va ADMIN_PASS_2 kerak"); process.exit(1); }
 if (BOT_ONLY && BOT_ENABLED && !process.env.BOT_TOKEN) { console.error("BOT_ONLY rejimida BOT_TOKEN kerak"); process.exit(1); }
