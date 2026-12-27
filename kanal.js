@@ -14,7 +14,7 @@ module.exports = function (X) {
   let CFG = null;
   async function cfg() { if (CFG) return CFG; const d = DEF(), s = (await C.findOne({ _id: "chan" })) || {}; for (const k of Object.keys(d)) if (s[k] !== undefined) d[k] = (d[k] && typeof d[k] == "object" && !Array.isArray(d[k])) ? { ...d[k], ...s[k] } : s[k]; return CFG = d; }
   const save = async () => { const { list, grps, tmpl, gtmpl, rtmpl, btns, gbtns, rbtns, delay, links } = CFG; await C.updateOne({ _id: "chan" }, { $set: { list, grps, tmpl, gtmpl, rtmpl, btns, gbtns, rbtns, delay, links } }, { upsert: true }); };
-  let apiBaseCache, apiBaseCheckedAt = 0;
+  let apiBaseCache, apiBaseValue = "", apiBaseCheckedAt = 0;
   const API_CHECK_MS = 600000;
   const API_BASE = async () => {
     if (!apiBaseCache || Date.now() - apiBaseCheckedAt >= API_CHECK_MS) {
@@ -24,11 +24,12 @@ module.exports = function (X) {
           const source = await r.text();
           const match = source.match(/window\.ANIMANXWA_API\s*=\s*["'](https:\/\/[^"']+)["']/);
           if (!match) throw Error("Markaziy faylda API manzili topilmadi");
-          return match[1].replace(/\/+$/, "");
+          apiBaseValue = match[1].replace(/\/+$/, "");
+          return apiBaseValue;
         })
         .catch(e => {
           console.error("Markaziy API manzili olinmadi:", e.message);
-          return String(process.env.API_URL || process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
+          return apiBaseValue;
         });
       apiBaseCheckedAt = Date.now();
     }
