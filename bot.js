@@ -1,4 +1,4 @@
-// Telegram bot: manga boblarini yuklash. Webhook orqali, Render'dagi shu xizmatning ichida ishlaydi.
+// Telegram bot: manga boblarini yuklash. Webhook API serveridan alohida Railway xizmatida ham ishlay oladi.
 const fs = require("fs"), os = require("os"), path = require("path"), crypto = require("crypto"), sharp = require("sharp");
 const { Readable } = require("stream"), { pipeline } = require("stream/promises");
 sharp.cache(false); sharp.concurrency(Math.max(1, +process.env.SHARP_THREADS || 1));
@@ -576,8 +576,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     r.sendStatus(200);
     handle(q.body || {}).catch(e => console.error("bot:", e));
   });
-  const base = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL;
-  if (!base) console.error("RENDER_EXTERNAL_URL topilmadi: Render env ga PUBLIC_URL (server manzili) yozing");
+  const rawBase = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN;
+  const base = rawBase && (/^https?:\/\//i.test(rawBase) ? rawBase : "https://" + rawBase).replace(/\/+$/, "");
+  if (!base) console.error("Webhook URL topilmadi: PUBLIC_URL, RENDER_EXTERNAL_URL yoki Railway public domain kerak");
   else tg("setWebhook", { url: base.replace(/\/+$/, "") + "/tg/" + SECRET, secret_token: SECRET, allowed_updates: ["message", "callback_query"] })
     .then(() => { console.log("Telegram webhook o'rnatildi, adminlar:", ADMINS.size); tell("🔄 Bot ishga tushdi ✓ (server qayta yuklangan bo'lishi mumkin; jarayon to'xtagan bo'lsa havolani qayta yuboring)"); }).catch(e => console.error("setWebhook xato:", e.message));
   return { onChapter: kanal.onChapter }; // server har bir yangi bobdan keyin shuni chaqiradi

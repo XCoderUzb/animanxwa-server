@@ -20,9 +20,19 @@ const mediaDel = async urls => { // bazadan o'chirilgan narsaning fayllarini R2 
 };
 const express = require("express"), cors = require("cors"), crypto = require("crypto"), { MongoClient, ObjectId } = require("mongodb");
 const { MONGODB_URI, ADMIN_PASS_1, ADMIN_PASS_2 } = process.env;
-if (!MONGODB_URI || !ADMIN_PASS_1 || !ADMIN_PASS_2) { console.error("MONGODB_URI, ADMIN_PASS_1 va ADMIN_PASS_2 kerak"); process.exit(1); }
-const SECRET = process.env.SESSION_SECRET || crypto.createHash("sha256").update(MONGODB_URI + ADMIN_PASS_2).digest("hex");
-const app = express(); app.disable("x-powered-by"); app.set("trust proxy", 1); app.use(cors()); app.use(express.json({ limit: "2mb" }));
+const BOT_ONLY = process.env.BOT_ONLY === "true", BOT_ENABLED = process.env.BOT_ENABLED !== "false";
+const PUBLIC_BASE = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN;
+if (!MONGODB_URI || (!BOT_ONLY && (!ADMIN_PASS_1 || !ADMIN_PASS_2))) { console.error(BOT_ONLY ? "MONGODB_URI kerak" : "MONGODB_URI, ADMIN_PASS_1 va ADMIN_PASS_2 kerak"); process.exit(1); }
+if (BOT_ONLY && BOT_ENABLED && !process.env.BOT_TOKEN) { console.error("BOT_ONLY rejimida BOT_TOKEN kerak"); process.exit(1); }
+if (BOT_ONLY && BOT_ENABLED && !PUBLIC_BASE) { console.error("BOT_ONLY rejimida Railway public domain yoki PUBLIC_URL kerak"); process.exit(1); }
+const SECRET = process.env.SESSION_SECRET || crypto.createHash("sha256").update(MONGODB_URI + (ADMIN_PASS_2 || "")).digest("hex");
+const app = express(); app.disable("x-powered-by"); app.set("trust proxy", 1); app.use(cors());
+app.use((q, r, n) => {
+  if (!BOT_ONLY || q.path === "/health" || /^\/tg\/[a-f0-9]{32}$/.test(q.path)) return n();
+  return r.sendStatus(404);
+});
+app.get("/health", (q, r) => r.json({ ok: true, mode: BOT_ONLY ? "bot" : "api" }));
+app.use(express.json({ limit: "2mb" }));
 try { app.use(require("compression")()); } catch (e) { console.log("compression o'rnatilmagan"); }
 let MCACHE = { t: 0, j: "", s: "" }; // manga ro'yxati 20 soniya xotirada turadi (ko'p foydalanuvchida server tez ishlashi uchun)
 app.use((q, r, n) => { if (q.method !== "GET" && /^\/api\/admin\//.test(q.path)) MCACHE.t = 0; n(); });
@@ -658,7 +668,10 @@ MongoClient.connect(MONGODB_URI).then(async c => {
   const d = c.db("animanxwa"); M = d.collection("manga"); P = d.collection("pages"); C = d.collection("cfg"); N = d.collection("notif"); D = d.collection("dev"); R = d.collection("rates"); A = d.collection("ads"); U = d.collection("users"); S = d.collection("sites"); SM = d.collection("smanga"); SP = d.collection("spages"); SR = d.collection("srates"); L = d.collection("rlog"); G = d.collection("acc"); GC = d.collection("acode"); CM = d.collection("cmt"); RL = d.collection("reels"); CM.createIndex({ m: 1, c: 1, at: -1 }).catch(() => {}); CM.createIndex({ r: 1, at: -1 }).catch(() => {}); GC.createIndex({ at: 1 }, { expireAfterSeconds: 900 }).catch(() => {}); L.createIndex({ d: 1 }, { expireAfterSeconds: 34000000 }).catch(() => {});
   try { await C.updateOne({ _id: "sinov" }, { $set: { t: Date.now() } }, { upsert: true }); await C.deleteOne({ _id: "sinov" }); console.log("MongoDB yozish sinovi: OK"); }
   catch (e) { console.error("MongoDB yozish sinovi XATO. Atlas > Database Access > foydalanuvchiga 'Read and write to any database' huquqini bering:", e.message); }
-  try { const bt = require("./bot")({ app, M, P, bz, notifyChapter, D, C, G, db: d, store }); if (bt && bt.onChapter) chapterHook = bt.onChapter; } catch (e) { console.error("Bot yuklanmadi (API ishlayveradi):", e.message); }
+  if (BOT_ENABLED) {
+    try { const bt = require("./bot")({ app, M, P, bz, notifyChapter, D, C, G, db: d, store }); if (bt && bt.onChapter) chapterHook = bt.onChapter; }
+    catch (e) { console.error("Bot yuklanmadi (API ishlayveradi):", e.message); if (BOT_ONLY) process.exit(1); }
+  } else console.log("BOT_ENABLED=false: bu xizmatda Telegram bot o'chirilgan");
   let lastCoinPush = "";
   setInterval(async () => { // har soat boshida (Toshkent vaqti) eslatma; soat 9:00 da "bir soatdan keyin yonadi" ogohlantirishi
     try {
