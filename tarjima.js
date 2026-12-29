@@ -173,7 +173,7 @@ module.exports = function (X) {
     fd.append("file", new Blob([buf], { type: mime }), "page." + (mime.split("/")[1] || "png").replace("jpeg", "jpg"));
     fd.append("target_lang", "uz"); if (c.models[eng]) fd.append("translator", c.models[eng]);
     fd.append("font", c.font); fd.append("text_align", o.align); fd.append("min_font_size", String(o.minfont)); fd.append("stroke_disabled", String(!o.stroke)); fd.append("bubbles_only", String(o.bubbles)); fd.append("reasoning_effort", o.reason);
-    if (c.prompt) fd.append("custom_prompt", c.prompt.slice(0, 2000)); const gl = glossJson(c.glossary); if (gl.length) fd.append("glossary", JSON.stringify(gl).slice(0, 12000)); fd.append("context", ctx || "None");
+    if (c.prompt) fd.append("custom_prompt", c.prompt.slice(0, 2000)); const gl = glossJson(c.glossary); if (gl.length) fd.append("glossary", JSON.stringify(gl).slice(0, 12000));
     if (eng == "gemini") hd["x-byok-google"] = pk; else if (eng == "openrouter") hd["x-byok-openrouter"] = pk; else if (eng == "groq") { hd["x-byok-local"] = pk; hd["x-byok-local-url"] = GROQ_URL; }
     if (eng != "torii") hd["x-byok-fallback"] = String(o.fallback);
     const r = await fetch(TORII, { method: "POST", headers: hd, body: fd, signal: AbortSignal.timeout(300000) }), raw = await r.text();
@@ -249,7 +249,7 @@ module.exports = function (X) {
           const spread = sw / sh > 1.1 || (manga && sh / sw > 3); // keng (yoyilma) sahifa, mangada juda uzuni ham, birlashtirilmaydi
           const p = await rgbOf(src, spread ? Math.min(sw, WMAX * 2) : W); p.n = n;
           if (spread) { await flush(); await runGroup([p], p.w); return; }
-          const maxP = R.noMerge ? 1 : 100; // asosiy chegara: piksel (RAM) va bo'y
+          const maxP = R.noMerge || c.engine == "torii" ? 1 : 100; // Torii modelida birlashtirilmaydi (stack haqi); o'z kalitida chegara: piksel va bo'y
           if (grp.length && (grp.length >= maxP || grpPx + p.w * p.h > MERGE_PX || grp.reduce((t, q) => t + q.h + MKH, 0) + p.h > HMAX)) await flush();
           grp.push(p); grpPx += p.w * p.h; if (grp.length >= maxP) await flush();
         };
@@ -353,7 +353,7 @@ module.exports = function (X) {
   }
 
   // ---------- kirish nuqtasi ----------
-  const collectText = (s, c) => `🌐 <b>Tarjima</b> · ${PROV[c.engine]}\nTuri: <b>${s.type == "manga" ? "📚 Manga" : "📜 Manhwa/Manhua"}</b> — ${s.type == "manga" ? "sahifalar birlashtirib tarjima qilinadi (kredit tejaladi), keyin o'z joyiga kesiladi" : "sahifalar uzun rasmlarga birlashtirib tarjima qilinadi va kesilmaydi"}.\n\nPDF yoki rasmlarni (JPG, PNG, WEBP) yuboring. Har bir PDF alohida bob bo'ladi, ketma-ket rasmlar esa bitta bob.\nTayyor bo'lgach «▶️ Boshlash» ni bosing.`;
+  const collectText = (s, c) => `🌐 <b>Tarjima</b> · ${PROV[c.engine]}\nTuri: <b>${s.type == "manga" ? "📚 Manga" : "📜 Manhwa/Manhua"}</b> — ${s.type == "manga" ? "o'z kalitingizda sahifalar birlashtiriladi, keyin kesiladi" : "o'z kalitingizda sahifalar uzun rasmga birlashtiriladi"}.\n\nPDF yoki rasmlarni (JPG, PNG, WEBP) yuboring. Har bir PDF alohida bob bo'ladi, ketma-ket rasmlar esa bitta bob.\nTayyor bo'lgach «▶️ Boshlash» ni bosing.`;
   const collectKb = s => [[B((s.type == "manga" ? "✅ " : "") + "📚 Manga", "type:manga"), B((s.type == "manhwa" ? "✅ " : "") + "📜 Manhwa", "type:manhwa")], [B("▶️ Boshlash", "go"), B("🗑 Tozalash", "clr")], [B("✖️ Bekor qilish", "x")]];
   async function startCollect(id) {
     const c = await cfg(id); if (!c.keys.torii.length) return say(id, "Avval Torii API kalitini kiriting: /tarjima_sozlash → API kalitlar");
