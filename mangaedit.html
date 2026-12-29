@@ -1,0 +1,54 @@
+<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>Manga muharriri</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<style>body{margin:0;background:#111;color:#eee;font:15px system-ui;padding-bottom:230px}
+.pg{margin:10px 0}.hd{display:flex;justify-content:space-between;padding:4px 10px}.wr{position:relative}.wr canvas{display:block;width:100%}.wr .ov{position:absolute;inset:0;height:100%}
+button,select,textarea{font:inherit;background:#26262d;color:#fff;border:0;border-radius:8px;padding:8px 12px}
+#bar{position:fixed;left:0;right:0;bottom:0;background:#1a1a20;padding:8px;display:grid;gap:6px}.row{display:flex;gap:6px;align-items:center}.row>*{flex:1;min-width:0}</style></head><body>
+<div id="pages">Yuklanmoqda...</div>
+<div id="bar"><div id="ed" hidden>
+<textarea id="t" rows="2" style="width:100%;box-sizing:border-box" placeholder="Tarjima matni"></textarea>
+<div class="row"><select id="f"></select><select id="c"><option value="#000">Qora</option><option value="#fff">Oq</option></select><select id="bg"><option value="">Fonsiz</option><option value="#fff">Oq fon</option><option value="#000">Qora fon</option></select></div>
+<div class="row">Harf<input id="s" type="range" min="0.015" max="0.12" step="0.001">Eni<input id="w" type="range" min="0.1" max="1" step="0.01"><button id="del">🗑</button></div></div>
+<div class="row"><button id="add">➕ Matn</button><button id="pdf">📄 PDF qilish</button></div></div>
+<script>
+const $=i=>document.getElementById(i),S=new URLSearchParams(location.search).get("s"),url=(p,x="")=>`/api/medit/${p}?s=${S}${x}`;
+pdfjsLib.GlobalWorkerOptions.workerSrc="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+window.Telegram&&Telegram.WebApp.expand();window.Telegram&&Telegram.WebApp.disableVerticalSwipes&&Telegram.WebApp.disableVerticalSwipes();
+let doc,pages=[],sel=null,cur=null,adding=false,font="sans-serif";
+// ko'rinish va PDF bitta funksiya bilan chiziladi
+function box(g,b,W){const fs=b.s*W,bw=b.w*W;g.font=`${fs}px "${b.f}"`;g.textAlign="center";g.textBaseline="middle";const L=[];
+  for(const part of (b.t||"Matn").split("\n")){let l="";for(const w of part.split(" ")){const n=l?l+" "+w:w;if(l&&g.measureText(n).width>bw){L.push(l);l=w}else l=n}L.push(l)}
+  const h=L.length*fs*1.15,x=b.x*W,y=b.y*g.canvas.height;if(b.bg){g.fillStyle=b.bg;g.beginPath();g.rect(x-bw/2-fs*.2,y-h/2-fs*.2,bw+fs*.4,h+fs*.4);g.fill()}
+  g.fillStyle=b.c;L.forEach((l,i)=>g.fillText(l,x,y-h/2+fs*1.15*(i+.5)));return{x:x-bw/2,y:y-h/2,w:bw,h}}
+function draw(p){const g=p.ov.getContext("2d");g.clearRect(0,0,p.ov.width,p.ov.height);for(const b of p.boxes){b.r=box(g,b,p.ov.width);if(b===sel){g.strokeStyle="#4af";g.lineWidth=3;g.strokeRect(b.r.x,b.r.y,b.r.w,b.r.h)}}}
+async function render(p,cv,W){const pg=await doc.getPage(p.n),v=pg.getViewport({scale:W/p.pw});cv.width=v.width;cv.height=v.height;await pg.render({canvasContext:cv.getContext("2d"),viewport:v}).promise}
+function select(b,p){const old=cur;sel=b;cur=p;$("ed").hidden=!b;if(b)for(const k of ["t","f","c","bg","s","w"])$(k).value=b[k];if(old&&old!==p)draw(old);p&&draw(p)}
+function setup(p){const d=document.createElement("div");d.className="pg";d.innerHTML=`<div class="hd"><b>${p.n}-sahifa</b><button>🗑 Sahifani o'chirish</button></div><div class="wr"><canvas></canvas><canvas class="ov"></canvas></div>`;
+  const [bg,ov]=d.querySelectorAll("canvas");Object.assign(p,{el:d,bg,ov});const W=1000,H=Math.round(W*p.ph/p.pw);bg.width=ov.width=1;d.querySelector(".wr").style.aspectRatio=`${W}/${H}`;
+  d.querySelector("button").onclick=()=>{const b=d.querySelector("button");if(!b.dataset.ok){b.dataset.ok=1;b.textContent="Aniqmi? Yana bosing";return}pages.splice(pages.indexOf(p),1);d.remove();if(cur===p)select(null,null)};
+  new IntersectionObserver(async([e])=>{if(e.isIntersecting&&!p.on){p.on=1;ov.width=W;ov.height=H;draw(p);await render(p,bg,W).catch(()=>{})}else if(!e.isIntersecting&&p.on){p.on=0;bg.width=ov.width=1}},{rootMargin:"600px"}).observe(d);
+  let drag=null;const at=e=>{const r=ov.getBoundingClientRect();return[(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height]};
+  ov.onpointerdown=e=>{const[x,y]=at(e);if(adding){adding=false;$("add").textContent="➕ Matn";const b={x,y,w:.4,s:.04,t:"",f:font,c:"#000",bg:""};p.boxes.push(b);select(b,p);$("t").focus();return}
+    const px=x*ov.width,py=y*ov.height,b=[...p.boxes].reverse().find(b=>b.r&&px>=b.r.x&&px<=b.r.x+b.r.w&&py>=b.r.y&&py<=b.r.y+b.r.h);select(b||null,p);if(b){drag=[b.x-x,b.y-y];ov.setPointerCapture(e.pointerId)}};
+  ov.onpointermove=e=>{if(drag&&sel){const[x,y]=at(e);sel.x=x+drag[0];sel.y=y+drag[1];draw(p)}};ov.onpointerup=ov.onpointercancel=()=>drag=null;
+  // matn ustida sudralganda sahifa aylanib ketmasin
+  ov.addEventListener("touchstart",e=>{if(drag)e.preventDefault()},{passive:false});ov.addEventListener("touchmove",e=>{if(drag)e.preventDefault()},{passive:false});
+  $("pages").appendChild(d)}
+for(const k of ["t","f","c","bg","s","w"])$(k).oninput=e=>{if(!sel)return;sel[k]=k==="s"||k==="w"?+e.target.value:e.target.value;if(k==="f")font=sel.f;draw(cur)};
+$("add").onclick=()=>{adding=true;$("add").textContent="Sahifada joyni bosing"};
+$("del").onclick=()=>{cur.boxes.splice(cur.boxes.indexOf(sel),1);select(null,cur)};
+$("pdf").onclick=async()=>{const btn=$("pdf");if(!pages.length)return;btn.disabled=true;const p0=cur;select(null,p0);
+  try{let out;const cv=document.createElement("canvas");for(let i=0;i<pages.length;i++){const p=pages[i];btn.textContent=`${i+1}/${pages.length}...`;await render(p,cv,Math.min(1400,p.pw*2));const g=cv.getContext("2d");p.boxes.filter(b=>b.t.trim()).forEach(b=>box(g,b,cv.width));
+    const size=[p.pw,p.ph],o=p.pw>p.ph?"l":"p";if(!out)out=new jspdf.jsPDF({unit:"pt",format:size,orientation:o,compress:true});else out.addPage(size,o);out.addImage(cv.toDataURL("image/jpeg",.9),"JPEG",0,0,p.pw,p.ph)}
+    const blob=out.output("blob");if(blob.size>49e6)throw Error("PDF 49 MB dan katta, bo'lib yuboring");btn.textContent="Botga yuborilmoqda...";
+    const r=await fetch(url("done"),{method:"POST",headers:{"Content-Type":"application/pdf"},body:blob});if(!r.ok)throw Error(await r.text());btn.textContent="✅ Botga yuborildi"}
+  catch(e){btn.textContent="Xato: "+e.message}btn.disabled=false};
+(async()=>{try{const r=await fetch(url("pdf"));if(!r.ok)throw Error(await r.text());doc=await pdfjsLib.getDocument({data:await r.arrayBuffer()}).promise;
+  for(const [i,n] of (await(await fetch(url("fonts"))).json()).entries()){try{const ff=new FontFace("tr"+i,`url(${url("font","&n="+encodeURIComponent(n))})`);await ff.load();document.fonts.add(ff);$("f").add(new Option(n.replace(/\.\w+$/,""),"tr"+i))}catch(e){}}
+  $("f").add(new Option("Oddiy","sans-serif"));font=$("f").value;$("pages").textContent="";
+  for(let n=1;n<=doc.numPages;n++){const v=(await doc.getPage(n)).getViewport({scale:1}),p={n,pw:v.width,ph:v.height,boxes:[]};pages.push(p);setup(p)}
+}catch(e){$("pages").textContent="Xato: "+e.message}})();
+</script></body></html>

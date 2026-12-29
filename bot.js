@@ -535,7 +535,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const loader = async id => { const mc = await C.findOne({ _id: "menu" }); if (!mc || !mc.loading) return async () => {}; const r = await tg("sendSticker", { chat_id: id, sticker: mc.loading }).catch(() => null); return async () => { if (r) tg("deleteMessage", { chat_id: id, message_id: r.message_id }).catch(() => {}); }; }; // «yuklanmoqda» stikeri: ish tugashi bilan o'chadi
   const kanal = require("./kanal")({ tg, say, esc, ADMINS, C, db, M, sharp, TOKEN, slug, accOf, loader }); // kanal/guruh postlari va «Bot orqali o'qish»
   const menyu = require("./menyu")({ tg, say, esc, ADMINS, C, db, M, P, sharp, dl, up, bz, slug, reset, beginUpload, uploader, isTr, accOf, getPolicy, loader, kanal, tarjimaAccess: access, tarjimaDenied: denied, tarjima: () => tarjima }); // /start menyu, profil, bildirishnoma, tarjimon yuklashi
+  const medit = require("./mangaedit")({ app, tg, say, ADMINS, dl, db }); // /MangaEdit
   async function handle(u) {
+    if (await medit.handle(u).catch(e => (console.error("medit:", e), false))) return;
     if (await tarjima.handle(u).catch(e => (console.error("tarjima:", e), false))) return;
     if (await kanal.handle(u).catch(e => (console.error("kanal:", e), false))) return;
     if (await menyu.handle(u).catch(e => (console.error("menyu:", e), false))) return;
