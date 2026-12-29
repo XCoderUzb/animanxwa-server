@@ -32,7 +32,7 @@ if (!LOCAL_BOT && BOT_ONLY && BOT_ENABLED && !PUBLIC_BASE) { console.error("BOT_
 const SECRET = process.env.SESSION_SECRET || crypto.createHash("sha256").update(MONGODB_URI + (ADMIN_PASS_2 || "")).digest("hex");
 const app = express(); app.disable("x-powered-by"); app.set("trust proxy", 1); app.use(cors());
 app.use((q, r, n) => {
-  if (!BOT_ONLY || q.path === "/health" || /^\/tg\/[a-f0-9]{32}$/.test(q.path)) return n();
+  if (!BOT_ONLY || q.path === "/health" || /^\/tg\/[a-f0-9]{32}$/.test(q.path) || /^\/(mangaedit$|api\/medit\/)/.test(q.path)) return n();
   return r.sendStatus(404);
 });
 app.get("/health", (q, r) => r.json({ ok: true, mode: BOT_ONLY ? "bot" : "api" }));
