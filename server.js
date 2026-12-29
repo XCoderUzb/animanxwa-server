@@ -115,7 +115,7 @@ const tgInit = init => { // Telegram initData imzosini tekshiradi (soxta so'rovd
   try { return JSON.parse(p.get("user") || "null"); } catch (e) { return null; }
 };
 app.post("/api/mini/auth", wrap(async (q, r) => {
-  const u = tgInit((q.body || {}).initData); if (!u || !u.id) return r.status(401).json({ error: "Telegram tasdiqlamadi" });
+  const u = tgInit((q.body || {}).initData); if (!u || !u.id) { if (!MINI_TOKEN()) console.error("Mini App: BOT_TOKEN (yoki MINI_BOT_TOKEN) kiritilmagan"); return r.status(401).json({ error: MINI_TOKEN() ? "Telegram tasdiqlamadi" : "Serverda BOT_TOKEN sozlanmagan" }); }
   const sub = "tg" + u.id, name = [u.first_name, u.last_name].filter(Boolean).join(" ") || u.username || "Foydalanuvchi";
   await G.updateOne({ _id: sub }, { $setOnInsert: { name, tg: u.id, username: u.username || "", email: "", at: Date.now(), first: Date.now() } }, { upsert: true }); // ilovadagi Telegram kirish bilan bir xil akkaunt
   const a = await G.findOne({ _id: sub });

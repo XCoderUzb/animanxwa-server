@@ -128,7 +128,10 @@ module.exports = function (X) {
     try {
       const mg = await findByPayload(payload), c = await cfg(); if (!mg) return say(id, "😕 Bunday manga topilmadi. Havola eskirgan bo'lishi mumkin.");
       const u = await urls(mg);
-      if (mg.age >= 18) return say(id, `🔞 <b>${esc(mg.title)}</b> 18+ toifasida. Uni AniManxwa ilovasida tug'ilgan sanangizni kiritib o'qishingiz mumkin.`, [[{ text: BTN.app, url: u.app }]]);
+      if (mg.age >= 18) { // muqovasiz xabar; yosh Mini App ichida tekshiriladi
+        const mini = (process.env.MINI_URL || c.links.mini || (c.links.reader + "mini/")), kb = [[{ text: BTN.start, web_app: { url: `${mini}${mini.includes("?") ? "&" : "?"}m=${mg._id}` } }], [{ text: BTN.app, url: u.app }]];
+        return say(id, `🔞 <b>${esc(mg.title)}</b> 18+ toifasida. O'qish uchun ro'yxatdan o'tib, yoshingizni tasdiqlang.`, kb);
+      }
       const a = await accOf(from.id), rc = a && a.data && a.data.rc && a.data.rc[mg._id]; let last = null;
       if (rc) for (const k in rc) if (!last || (rc[k].t || 0) > (last.t || 0)) last = { cid: +k, ...rc[k] };
       const chap = last && (mg.chapters || []).find(x => x.id == last.cid), cont = !!chap;
