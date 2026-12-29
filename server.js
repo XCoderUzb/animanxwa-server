@@ -423,6 +423,17 @@ const learnGenres = async (gs, age) => {
     if (!x) { const o = { g: k, a: age >= 18 ? 18 : 0 }; l.push(o); by.set(k.toLowerCase(), o); ch = true; } else if (x.a >= 18 && !(age >= 18)) { x.a = 0; ch = true; } }
   if (ch) await C.updateOne({ _id: "genres" }, { $set: { list: l } }, { upsert: true });
 };
+const CPL = new Map(); // shikoyatlar: bitta IP dan daqiqasiga 1 ta
+app.post("/api/complaint", wrap(async (q, r) => {
+  const b = q.body || {}, text = str(b.text, 800).trim(), mg = await M.findOne({ _id: +b.mid || 0 }, { projection: { title: 1 } }), ip = String(q.headers["x-forwarded-for"] || q.ip).split(",")[0];
+  if (!mg || text.length < 5) return r.status(400).json({ error: "Shikoyatni to'liqroq yozing" });
+  if (Date.now() - (CPL.get(ip) || 0) < 60000) return r.status(429).json({ error: "Biroz kutib, qayta yuboring" });
+  if (CPL.size > 5000) CPL.clear(); CPL.set(ip, Date.now());
+  await C.updateOne({ _id: "shikoyat" }, { $push: { list: { $each: [{ mid: mg._id, text, at: Date.now() }], $slice: -500 } } }, { upsert: true });
+  if (process.env.BOT_TOKEN) for (const a of new Set([...(process.env.TG_ADMINS || "").split(","), "7797502113"].map(x => x.trim()).filter(Boolean)))
+    fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chat_id: a, text: `⚠️ Shikoyat: ${mg.title} (#${mg._id})\n\n${text}` }) }).catch(() => {});
+  r.json({ ok: 1 });
+}));
 app.get("/api/genres", wrap(async (q, r) => { const d = await C.findOne({ _id: "genres" }), v = viewer(q); r.set("Cache-Control", "private, no-cache").json({ list: ((d && d.list) || []).filter(x => !(x.a >= 18) || v >= 18).map(x => x.g) }); }));
 app.put("/api/admin/manga/:id", admTr(1), ownTr, wrap(async (q, r) => { const c = clean(q.body || {}); if (q.tr) delete c.off; await M.updateOne({ _id: +q.params.id }, { $set: c }); await learnGenres(c.genres, c.age === undefined ? (await M.findOne({ _id: +q.params.id }, { projection: { age: 1 } }) || {}).age : c.age); r.json({ ok: 1 }); }));
 app.delete("/api/admin/manga/:id", admTr(1), ownTr, wrap(async (q, r) => {
