@@ -103,7 +103,7 @@ module.exports = function (X) {
   }
 
   // ---------- manga: sahifalarni birlashtirib tarjima qilish (kredit tejash) ----------
-  const MKH = 16, MKC = [255, 0, 255], WMAX = +process.env.TR_WMAX || 1600;
+  const MKH = 16, MKC = [255, 0, 255], WMAX = +process.env.TR_WMAX || 1600, HMAX = 30000; // HMAX: birlashgan rasmning eng katta bo'yi (canvas chegarasi 32767 px, Torii chegarasi 100000 px)
   const MERGE_PX = +process.env.MERGE_PX || Math.min(40e6, Math.max(6e6, ((memCap || 2e9) - 350 * 1048576) / 20)); // bitta so'rovdagi eng ko'p piksel (RAM ga qarab)
   const dimsOf = async src => { if (src && src.data && src.width) return [src.width, src.height]; const m = await sharp(src, { failOn: "none" }).metadata(); return m.orientation >= 5 ? [m.height, m.width] : [m.width, m.height]; };
   async function rgbOf(src, width) { // har qanday manbani RGB xom piksellarga aylantiradi (kerak bo'lsa eni bo'yicha o'lchaydi)
@@ -180,7 +180,8 @@ module.exports = function (X) {
     let j; try { j = JSON.parse(raw); } catch (e) { j = null; }
     if (!r.ok || !j || !j.image) { const msg = (j && (j.message || j.error || j.detail)) || raw.slice(0, 200) || "javob yo'q", e = Error(`Torii ${r.status}: ${msg}`); e.status = r.status; e.retry = +r.headers.get("retry-after") || 0; if (r.status == 401 || r.status == 403 || r.status == 402 || /credit|insufficient|balance/i.test(String(msg))) e.fatal = true; throw e; }
     const du = s => Buffer.from(String(s).split(",").pop(), "base64");
-    const md = j.metadata || {}; return { image: du(j.image), inpainted: j.inpainted ? du(j.inpainted) : null, texts: j.text || [], context: j.context || ctx, credits: typeof md.credits_used == "number" ? md.credits_used : null, stack: md.stack_surcharge || 0 };
+    const md = j.metadata || {};
+    console.log("narx:", md.credits_used, "stack:", md.stack_surcharge, "prompt:", md.prompt_tokens, "javob:", md.completion_tokens, "fikrlash:", md.reasoning_tokens); return { image: du(j.image), inpainted: j.inpainted ? du(j.inpainted) : null, texts: j.text || [], context: j.context || ctx, credits: typeof md.credits_used == "number" ? md.credits_used : null, stack: md.stack_surcharge || 0 };
   }
   const sleep = ms => new Promise(r => setTimeout(r, process.env.TR_NOSLEEP ? 1 : ms));
 
@@ -221,29 +222,19 @@ module.exports = function (X) {
         const account = res => { R.reqs++; if (res.credits != null) { R.credits += res.credits; R.known = true; } };
         const attempt = async (buf, mime) => { let res = null, err = null; for (let a = 0; a < 3 && !res; a++) { try { res = await torii(buf, mime, c, ctx); } catch (e) { err = e; if (e.fatal) break; await sleep(e.retry ? e.retry * 1000 : [2000, 6000, 12000][a]); } } return { res, err }; };
         const final = res => (c.own && res.inpainted && Object.keys(c.fmap).length);
-        // --- manhwa: har bir uzun sahifa alohida ---
-        const doPage = async (buf, mime, n) => {
-          if (R.cancel || stop) return; const { res, err } = await attempt(buf, mime); let page;
-          if (res) {
-            bad = 0; tr++; ctx = res.context; account(res); R.pages++;
-            try { page = final(res) ? await typeset(res.inpainted, res.texts, c) : await toJpg(res.image); }
-            catch (e) { console.error("typeset:", e.message); page = await toJpg(res.image); }
-            if (page.h > 32000 || !page.buf) page = await toJpg(res.image);
-          } else {
-            fails.push(n); bad++; if (err && err.fatal) stop = err.message; else if (bad >= 3) stop = "ketma-ket 3 ta sahifada xato: " + (err && err.message);
-            page = await toJpg(buf); // tarjima bo'lmagan sahifa asl holida qoladi
-          }
-          out.add(page.buf, page.w, page.h); done++; await prog();
-        };
-        // --- manga: sahifalar birlashtiriladi, tarjimadan keyin chiziqlarga qarab kesiladi ---
+        // --- sahifalar birlashtiriladi; manga tarjimadan keyin kesiladi, manhwa uzun holida qoladi ---
         let W = 0, grp = [], grpPx = 0;
         const orig = async it => { const j = await sharp(it.data, { raw: { width: it.w, height: it.h, channels: 3 } }).jpeg({ quality: 92, chromaSubsampling: "4:4:4" }).toBuffer(); out.add(j, it.w, it.h); done++; };
         const runGroup = async (items, Wg) => {
           if (R.cancel || stop) return;
-          const L = layoutOf(items, c.opt.marker !== false && items.length > 1), pk = await buildPng(items, Wg, L), { res, err } = await attempt(pk.buf, pk.mime);
+          const L = layoutOf(items, manga && c.opt.marker !== false && items.length > 1), pk = await buildPng(items, Wg, L), { res, err } = await attempt(pk.buf, pk.mime);
           if (res) {
             bad = 0; ctx = res.context; account(res);
-            if (items.length >= 3 && res.credits != null && res.credits > items.length * 0.8 && !R.noMerge) { R.noMerge = true; await say(id, `⚠️ Birlashtirish kredit tejamadi (${items.length} sahifa = ${res.credits} kredit${res.stack ? `, shundan ${res.stack} — «stack» qo'shimcha haqi` : ""}). Qolgan sahifalar alohida tarjima qilinadi.`); }
+            if (items.length >= 3 && res.credits != null && res.credits >= items.length && !R.noMerge) { R.noMerge = true; await say(id, `⚠️ Birlashtirish kredit tejamadi (${items.length} sahifa = ${res.credits} kredit${res.stack ? `, shundan ${res.stack} — «stack» qo'shimcha haqi` : ""}). Qolgan sahifalar alohida tarjima qilinadi.`); }
+            if (!manga) { // kesilmaydi: butun uzun rasm PDF ga bitta sahifa bo'lib yoziladi (RAM tejaladi)
+              let page; try { page = final(res) ? await typeset(res.inpainted, res.texts, c) : await toJpg(res.image); } catch (e) { console.error("typeset:", e.message); page = await toJpg(res.image); }
+              tr += items.length; R.pages += items.length; out.add(page.buf, page.w, page.h); done += items.length; await prog(); return;
+            }
             let pages = null;
             try { const fin = final(res) ? (await typeset(res.inpainted, res.texts, c, true)).buf : res.image; pages = await cutPages(fin, L, Wg); } catch (e) { console.error("cut:", e.message); }
             if (pages && pages.length == items.length) { tr += items.length; R.pages += items.length; for (const p of pages) out.add(p.buf, p.w, p.h); done += items.length; await prog(); return; }
@@ -255,23 +246,22 @@ module.exports = function (X) {
         const flush = async () => { const g = grp; grp = []; grpPx = 0; if (g.length) await runGroup(g, W); };
         const feed = async (src, n) => {
           const [sw, sh] = await dimsOf(src); if (!W) W = Math.min(sw, WMAX);
-          const spread = sw / sh > 1.1 || sh / sw > 3; // keng (yoyilma) yoki juda uzun sahifa birlashtirilmaydi
+          const spread = sw / sh > 1.1 || (manga && sh / sw > 3); // keng (yoyilma) sahifa, mangada juda uzuni ham, birlashtirilmaydi
           const p = await rgbOf(src, spread ? Math.min(sw, WMAX * 2) : W); p.n = n;
           if (spread) { await flush(); await runGroup([p], p.w); return; }
-          const maxP = R.noMerge ? 1 : Math.max(1, c.opt.merge || 5);
-          if (grp.length && (grp.length >= maxP || grpPx + p.w * p.h > MERGE_PX)) await flush();
+          const maxP = R.noMerge ? 1 : 100; // asosiy chegara: piksel (RAM) va bo'y
+          if (grp.length && (grp.length >= maxP || grpPx + p.w * p.h > MERGE_PX || grp.reduce((t, q) => t + q.h + MKH, 0) + p.h > HMAX)) await flush();
           grp.push(p); grpPx += p.w * p.h; if (grp.length >= maxP) await flush();
         };
         if (ch.kind == "pdf") {
           const pf = path.join(dir, "in.pdf"); await upd(`${head()}\n⬇️ Yuklab olinmoqda...`, true); await getFileTo(ch.items[0], pf);
-          if (manga) { await renderPdf(pf, estScale(pf), async (src, n, tot) => { total = tot; await feed(src, n); }, { raw: true }); await flush(); }
-          else await renderPdf(pf, estScale(pf), async (png, n, tot) => { total = tot; await doPage(png, "image/png", n); });
+          await renderPdf(pf, estScale(pf), async (src, n, tot) => { total = tot; await feed(src, n); }, { raw: true }); await flush();
           fs.rmSync(pf, { force: true });
         } else {
           total = ch.items.length; let n = 0;
           for (const it of ch.items) { if (R.cancel || stop) break; n++; const p = path.join(dir, "img" + n); await getFileTo(it, p); const b = fs.readFileSync(p); fs.rmSync(p, { force: true });
-            if (manga) await feed(b, n); else { const m = await sharp(b).metadata(); await doPage(b, "image/" + (m.format == "jpeg" ? "jpeg" : m.format == "webp" ? "webp" : "png"), n); } }
-          if (manga) await flush();
+            await feed(b, n); }
+          await flush();
         }
         const files = out.finish();
         if (out.pages && tr) {
@@ -342,7 +332,7 @@ module.exports = function (X) {
       if (b == "stroke") o.stroke = !o.stroke; if (b == "bub") o.bubbles = !o.bubbles; if (b == "al") cyc("align", ["auto", "left", "center", "right"]); if (b == "mf") cyc("minfont", [6, 10, 14, 18]); if (b == "re") cyc("reason", ["none", "low", "medium", "high"]); if (b == "fb") o.fallback = !o.fallback; if (b == "mg") cyc("merge", [3, 5, 8, 12, 18]); if (b == "mk") o.marker = !o.marker;
       if (b) await saveCfg(id);
       const on = v => v ? "✅" : "❌";
-      return show(id, mid, "⚙️ <b>Qo'shimcha sozlamalar</b>\n\n• Kontur: matn atrofidagi ramka\n• Faqat pufaklar: ✅ bo'lsa SFX va fon yozuvlari tegilmaydi (lekin tizim oynalari ham o'tib ketishi mumkin)\n• Fikrlash: murakkab sahifalar uchun (kreditni ko'proq sarflaydi)\n• Zaxira: kalitingiz xato bersa Torii modeli tarjima qiladi (kredit ketadi)\n• Birlashtirish (faqat manga): bir so'rovga nechta sahifa. Ajratuvchi chiziq kesish aniqligini oshiradi", [[B(`${on(o.stroke)} Kontur`, "opt:stroke"), B(`${on(o.bubbles)} Faqat pufaklar`, "opt:bub")], [B("📚 Birlashtirish: " + o.merge + " sahifa", "opt:mg"), B(`${on(o.marker)} Ajratuvchi chiziq`, "opt:mk")], [B("↔️ Tekislash: " + o.align, "opt:al"), B("🔡 Min. o'lcham: " + o.minfont, "opt:mf")], [B("🧠 Fikrlash: " + o.reason, "opt:re"), B(`${on(o.fallback)} Zaxira`, "opt:fb")], back]);
+      return show(id, mid, "⚙️ <b>Qo'shimcha sozlamalar</b>\n\n• Kontur: matn atrofidagi ramka\n• Faqat pufaklar: ✅ bo'lsa SFX va fon yozuvlari tegilmaydi (lekin tizim oynalari ham o'tib ketishi mumkin)\n• Fikrlash: murakkab sahifalar uchun (kreditni ko'proq sarflaydi)\n• Zaxira: kalitingiz xato bersa Torii modeli tarjima qiladi (kredit ketadi)\n• Ajratuvchi chiziq (faqat manga): kesish aniqligini oshiradi", [[B(`${on(o.stroke)} Kontur`, "opt:stroke"), B(`${on(o.bubbles)} Faqat pufaklar`, "opt:bub")], [B(`${on(o.marker)} Ajratuvchi chiziq`, "opt:mk")], [B("↔️ Tekislash: " + o.align, "opt:al"), B("🔡 Min. o'lcham: " + o.minfont, "opt:mf")], [B("🧠 Fikrlash: " + o.reason, "opt:re"), B(`${on(o.fallback)} Zaxira`, "opt:fb")], back]);
     }
     if (a == "bal") {
       const k = pick(c, "torii"); if (!k) return say(id, "Avval Torii kalitini kiriting.");
@@ -363,7 +353,7 @@ module.exports = function (X) {
   }
 
   // ---------- kirish nuqtasi ----------
-  const collectText = (s, c) => `🌐 <b>Tarjima</b> · ${PROV[c.engine]}\nTuri: <b>${s.type == "manga" ? "📚 Manga" : "📜 Manhwa/Manhua"}</b> — ${s.type == "manga" ? `sahifalar ${c.opt.merge} tagacha birlashtirib tarjima qilinadi (kredit tejaladi), keyin o'z joyiga kesiladi` : "uzun sahifalar alohida tarjima qilinadi"}.\n\nPDF yoki rasmlarni (JPG, PNG, WEBP) yuboring. Har bir PDF alohida bob bo'ladi, ketma-ket rasmlar esa bitta bob.\nTayyor bo'lgach «▶️ Boshlash» ni bosing.`;
+  const collectText = (s, c) => `🌐 <b>Tarjima</b> · ${PROV[c.engine]}\nTuri: <b>${s.type == "manga" ? "📚 Manga" : "📜 Manhwa/Manhua"}</b> — ${s.type == "manga" ? "sahifalar birlashtirib tarjima qilinadi (kredit tejaladi), keyin o'z joyiga kesiladi" : "sahifalar uzun rasmlarga birlashtirib tarjima qilinadi va kesilmaydi"}.\n\nPDF yoki rasmlarni (JPG, PNG, WEBP) yuboring. Har bir PDF alohida bob bo'ladi, ketma-ket rasmlar esa bitta bob.\nTayyor bo'lgach «▶️ Boshlash» ni bosing.`;
   const collectKb = s => [[B((s.type == "manga" ? "✅ " : "") + "📚 Manga", "type:manga"), B((s.type == "manhwa" ? "✅ " : "") + "📜 Manhwa", "type:manhwa")], [B("▶️ Boshlash", "go"), B("🗑 Tozalash", "clr")], [B("✖️ Bekor qilish", "x")]];
   async function startCollect(id) {
     const c = await cfg(id); if (!c.keys.torii.length) return say(id, "Avval Torii API kalitini kiriting: /tarjima_sozlash → API kalitlar");
