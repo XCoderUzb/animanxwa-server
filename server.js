@@ -64,7 +64,7 @@ const clean = b => ({ title: str(b.title, 120), desc: str(b.desc, 4000), author:
   type: ["Manga", "Manhwa", "Manhua", "Novella"].includes(b.type) ? b.type : "Manga", status: b.status == "Tugallangan" ? "Tugallangan" : "Ongoing",
   pay: b.pay == "Obuna" ? "Obuna" : "Bepul", vols: num(b.vols), seasons: num(b.seasons), genres: list(b.genres, 40), tags: list(b.tags, 40), cover: str(b.cover, 300000),
   ...(b.age === undefined ? {} : { age: [0, 6, 12, 13, 16, 18].includes(+b.age) ? +b.age : 0 }),
-  ...(b.off === undefined ? {} : { off: !!b.off }), ...(b.trName === undefined ? {} : { trName: str(b.trName, 100), trUrl: /^https?:\/\//i.test(str(b.trUrl, 300)) ? str(b.trUrl, 300) : "" }), ...(b.titleEn === undefined ? {} : { titleEn: str(b.titleEn, 150) }), ...(b.titleRu === undefined ? {} : { titleRu: str(b.titleRu, 150) }) }); // yosh chegarasi (eski ilovalar yubormasa, o'zgarmaydi)
+  ...(b.off === undefined ? {} : { off: !!b.off }), ...(b.trName === undefined ? {} : { trName: str(b.trName, 100), trUrl: /^https?:\/\//i.test(str(b.trUrl, 300)) ? str(b.trUrl, 300) : "" }), ...(b.titleJa === undefined ? {} : { titleJa: str(b.titleJa, 150) }), ...(b.titleJaEn === undefined ? {} : { titleJaEn: str(b.titleJaEn, 150) }), ...(b.titleEn === undefined ? {} : { titleEn: str(b.titleEn, 150) }), ...(b.titleRu === undefined ? {} : { titleRu: str(b.titleRu, 150) }) }); // yosh chegarasi (eski ilovalar yubormasa, o'zgarmaydi)
 const nextId = async () => (await C.findOneAndUpdate({ _id: "mid" }, { $inc: { n: 1 } }, { upsert: true, returnDocument: "after" })).n;
 const bz = async () => ((await C.findOne({ _id: "baza" })) || { list: [] }).list;
 const fails = new Map();

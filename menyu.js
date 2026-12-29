@@ -86,6 +86,7 @@ module.exports = function (X) {
   const BC = new Map(), MS = new Map();
   const bcKb = btns => btns.length ? { inline_keyboard: btns.map(b => [U(b[0], b[1])]) } : undefined;
   async function audience(kind) {
+    if (kind == "adm") return [...ADMINS];
     const blocked = new Set((await TU.find({ blocked: true }, { projection: { _id: 1 } }).toArray()).map(x => x._id)); let ids = [];
     if (kind == "all") ids = (await TU.find({}, { projection: { _id: 1 } }).toArray()).map(x => x._id);
     else { const q = kind == "trn" ? { tg: { $exists: true }, "tr.until": { $gt: Date.now() } } : { tg: { $exists: true } }; ids = (await ACC.find(q, { projection: { tg: 1 } }).toArray()).map(x => x.tg); }
@@ -108,9 +109,10 @@ module.exports = function (X) {
     const stopped = BC.get("stop:" + job._id); BC.delete("stop:" + job._id); await C.deleteOne({ _id: key }).catch(() => {});
     await show(true); return say(job.admin, `${stopped ? "⛔ To'xtatildi" : "✅ Bildirishnoma yuborildi"}: ${job.ok} ta qabul qildi, ${job.blocked} ta botni bloklagan, ${job.fail} ta xato.`);
   }
+  const bcAsk = id => say(id, "📣 <b>Bildirishnoma</b>\nKimlarga yuboramiz?", [[B("👥 Hamma uchun", "m:bcw:all"), B("🛡 Adminlar uchun", "m:bcw:adm")], [B("✖️ Bekor", "m:bx")]]);
   async function bcPreview(id, st) {
     await tg("copyMessage", { chat_id: id, from_chat_id: st.src.chat, message_id: st.src.mid, ...(st.btns.length ? { reply_markup: bcKb(st.btns) } : {}) }).catch(e => say(id, "Ko'rinishni ko'rsatib bo'lmadi: " + esc(e.message)));
-    const n = { all: "hammaga", reg: "ro'yxatdan o'tganlarga", trn: "tarjimonlarga" }[st.aud], ids = await audience(st.aud); st.n = ids.length;
+    const n = { adm: "adminlarga", all: "hammaga", reg: "ro'yxatdan o'tganlarga", trn: "tarjimonlarga" }[st.aud], ids = await audience(st.aud); st.n = ids.length;
     return say(id, `☝️ Shu xabar <b>${n}</b> (${ids.length} kishi) yuboriladi${st.btns.length ? `, ${st.btns.length} ta tugma bilan` : ""}.`, [[B("✅ Yuborish", "m:bs"), B("✖️ Bekor", "m:bx")]]);
   }
 
@@ -143,9 +145,10 @@ module.exports = function (X) {
       if (d == "m:sd" && nm && nm.step == "desc") { nm.step = "cover"; await say(id, "4/5 Muqova rasmini yuboring (rasm sifatida).", [[B("✖️ Bekor", "m:nc")]]); return true; }
       if (d == "m:sg" && nm && nm.step == "genres") { await nmCreate(id, nm); return true; }
       if (!adm) return true;
-      if (d == "m:bc") { BC.set(id, { step: "msg" }); await say(id, "📣 <b>Bildirishnoma</b>\nFoydalanuvchilarga yuboriladigan xabarni yuboring (matn, rasm, video... qanday bo'lsa shunday ketadi). Bekor: /cancel"); return true; }
+      if (d == "m:bc") { await bcAsk(id); return true; }
       const bc = BC.get(id);
-      if (d == "m:bn" && bc && bc.step == "btn") { bc.step = "aud"; await audMenu(id); return true; }
+      if (d.startsWith("m:bcw:")) { BC.set(id, { step: "msg", adm: d.endsWith(":adm") }); await say(id, "Xabarni yuboring (matn, rasm, video... qanday bo'lsa shunday ketadi). Bekor: /cancel"); return true; }
+      if (d == "m:bn" && bc && bc.step == "btn") { if (bc.adm) { bc.aud = "adm"; bc.step = "ok"; await bcPreview(id, bc); return true; } bc.step = "aud"; await audMenu(id); return true; }
       if (d.startsWith("m:ba:") && bc && bc.step == "aud") { bc.aud = d.slice(5); bc.step = "ok"; await bcPreview(id, bc); return true; }
       if (d == "m:bx") { BC.delete(id); await say(id, "Bekor qilindi."); return true; }
       if (d == "m:bs" && bc && bc.step == "ok") {
@@ -171,7 +174,7 @@ module.exports = function (X) {
     if (/^\/(menu|yordam|help)(@\w+)?$/i.test(text)) { await sendHome(id, m.from); return true; }
     if (/^\/yuklash(@\w+)?$/i.test(text)) { await uploadMenu(id, m.from); return true; }
     if (/^\/cancel/i.test(text)) { const had = NM.has(id) || BC.has(id) || MS.has(id); NM.delete(id); BC.delete(id); MS.delete(id); if (had) { await say(id, "Bekor qilindi."); return true; } return false; }
-    if (adm && /^\/xabar(@\w+)?$/i.test(text)) { BC.set(id, { step: "msg" }); await say(id, "📣 <b>Bildirishnoma</b>\nFoydalanuvchilarga yuboriladigan xabarni yuboring (matn, rasm, video... qanday bo'lsa shunday ketadi). Bekor: /cancel"); return true; }
+    if (adm && /^\/xabar(@\w+)?$/i.test(text)) { await bcAsk(id); return true; }
     if (adm && /^\/menyu(@\w+)?$/i.test(text)) { await cfgMenu(id); return true; }
     if (text.startsWith("/")) return false;
     const nm = NM.get(id); if (nm && (nm.step == "title" || nm.step == "desc" || nm.step == "genres" || nm.step == "cover")) { if (nm.step != "cover" && !text) return true; await nmStep(id, nm, text, m); return true; }
@@ -181,7 +184,7 @@ module.exports = function (X) {
     if (bc && bc.step == "btn") {
       const lines = text.split("\n").map(x => x.trim()).filter(Boolean).slice(0, 6), out = [];
       for (const l of lines) { const p = l.split("|").map(x => x.trim()); if (p.length < 2 || !p[0] || !isHttp(p[1])) { await say(id, `«${esc(l)}» noto'g'ri. Format: <code>Matn | https://havola</code>`); return true; } out.push([p[0].slice(0, 40), p[1]]); }
-      bc.btns = out; bc.step = "aud"; await audMenu(id); return true;
+      bc.btns = out; if (bc.adm) { bc.aud = "adm"; bc.step = "ok"; await bcPreview(id, bc); return true; } bc.step = "aud"; await audMenu(id); return true;
     }
     const ms = MS.get(id);
     if (ms) {
