@@ -146,7 +146,7 @@ module.exports = function (X) {
   // ---------- guruhlarda manga nomiga javob ----------
   const norm = s => " " + String(s || "").toLowerCase().replace(/[ʻ'’‘`´]/g, "").replace(/[^a-z0-9\u0400-\u04ff]+/g, " ").trim() + " ";
   let IDX = { t: 0, list: [] };
-  async function index() { if (Date.now() - IDX.t < 60000) return IDX.list; const l = await M.find({}, { projection: { title: 1, age: 1 } }).toArray(); IDX = { t: Date.now(), list: l.filter(x => x.title).map(x => ({ id: x._id, nt: norm(x.title), age: x.age || 0 })).filter(x => x.nt.trim().length >= 4) }; return IDX.list; }
+  async function index() { if (Date.now() - IDX.t < 60000) return IDX.list; const l = await M.find({}, { projection: { title: 1, age: 1, off: 1 } }).toArray(); IDX = { t: Date.now(), list: l.filter(x => x.title && !x.off).map(x => ({ id: x._id, nt: norm(x.title), age: x.age || 0 })).filter(x => x.nt.trim().length >= 4) }; return IDX.list; }
   const findMention = async text => { const nt = norm(text); let best = null; for (const it of await index()) { const core = it.nt.trim(); if (!core.includes(" ") && core.length < 5) continue; const i = nt.indexOf(" " + core); if (i < 0) continue; const tail = nt.slice(i + 1 + core.length, i + 1 + core.length + 9); if (!/^[a-z]{0,6}( |$)/.test(tail)) continue; if (!best || core.length > best.core.length) best = { id: it.id, core }; } return best; };
   const COOL = new Map();
   async function groupMsg(m) {

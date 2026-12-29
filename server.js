@@ -64,7 +64,7 @@ const clean = b => ({ title: str(b.title, 120), desc: str(b.desc, 4000), author:
   type: ["Manga", "Manhwa", "Manhua", "Novella"].includes(b.type) ? b.type : "Manga", status: b.status == "Tugallangan" ? "Tugallangan" : "Ongoing",
   pay: b.pay == "Obuna" ? "Obuna" : "Bepul", vols: num(b.vols), seasons: num(b.seasons), genres: list(b.genres, 40), tags: list(b.tags, 40), cover: str(b.cover, 300000),
   ...(b.age === undefined ? {} : { age: [0, 6, 12, 13, 16, 18].includes(+b.age) ? +b.age : 0 }),
-  ...(b.titleEn === undefined ? {} : { titleEn: str(b.titleEn, 150) }), ...(b.titleRu === undefined ? {} : { titleRu: str(b.titleRu, 150) }) }); // yosh chegarasi (eski ilovalar yubormasa, o'zgarmaydi)
+  ...(b.off === undefined ? {} : { off: !!b.off }), ...(b.trName === undefined ? {} : { trName: str(b.trName, 100), trUrl: /^https?:\/\//i.test(str(b.trUrl, 300)) ? str(b.trUrl, 300) : "" }), ...(b.titleEn === undefined ? {} : { titleEn: str(b.titleEn, 150) }), ...(b.titleRu === undefined ? {} : { titleRu: str(b.titleRu, 150) }) }); // yosh chegarasi (eski ilovalar yubormasa, o'zgarmaydi)
 const nextId = async () => (await C.findOneAndUpdate({ _id: "mid" }, { $inc: { n: 1 } }, { upsert: true, returnDocument: "after" })).n;
 const bz = async () => ((await C.findOne({ _id: "baza" })) || { list: [] }).list;
 const fails = new Map();
@@ -79,8 +79,8 @@ const viewer = q => { const a = verify((q.headers.authorization || "").replace(/
 app.get("/", (q, r) => r.send("AniManxwa API ishlayapti"));
 
 // --- hamma uchun ---
-const mlist = async safe => { if (Date.now() - MCACHE.t >= 20000) { const l = (await M.find({}).sort({ _id: 1 }).toArray()).map(m => ({ id: m._id, ...m, _id: undefined })); const ows = [...new Set(l.map(m => m.owner).filter(Boolean))], onm = new Map((ows.length ? await G.find({ _id: { $in: ows } }, { projection: { name: 1 } }).toArray() : []).map(a => [a._id, a.name])); l.forEach(m => { if (m.owner) { m.trn = onm.get(m.owner) || ""; delete m.owner; } }); MCACHE = { t: Date.now(), j: JSON.stringify(l), s: JSON.stringify(l.filter(m => !(m.age >= 18))) }; } return safe ? MCACHE.s : MCACHE.j; };
-app.get("/api/manga", wrap(async (q, r) => { r.set("Content-Type", "application/json; charset=utf-8").set("Cache-Control", "private, no-cache").set("Vary", "Authorization, X-Auth").send(await mlist(!(viewer(q) >= 18))); }));
+const mlist = async (safe, adm) => { if (Date.now() - MCACHE.t >= 20000) { const l = (await M.find({}).sort({ _id: 1 }).toArray()).map(m => ({ id: m._id, ...m, _id: undefined })); const ows = [...new Set(l.map(m => m.owner).filter(Boolean))], onm = new Map((ows.length ? await G.find({ _id: { $in: ows } }, { projection: { name: 1 } }).toArray() : []).map(a => [a._id, a.name])); l.forEach(m => { if (m.owner) { m.trn = onm.get(m.owner) || ""; delete m.owner; } }); MCACHE = { t: Date.now(), j: JSON.stringify(l), s: JSON.stringify(l.filter(m => !m.off && !(m.age >= 18))), p: JSON.stringify(l.filter(m => !m.off)) }; } return adm ? MCACHE.j : safe ? MCACHE.s : MCACHE.p; };
+app.get("/api/manga", wrap(async (q, r) => { r.set("Content-Type", "application/json; charset=utf-8").set("Cache-Control", "private, no-cache").set("Vary", "Authorization, X-Auth").send(await mlist(!(viewer(q) >= 18), viewer(q) === 99)); }));
 // ================= TANGA (valyuta) =================
 // har soatda 1 tanga (kuniga 24 gacha) yig'iladi, "Olish" bosilmasa soat 10:00 da yonadi; bir kun umuman kirilmasa bepul tangalar yonadi
 const FREE = 5; // akkauntsiz ham o'qiladigan dastlabki boblar soni
@@ -125,7 +125,7 @@ app.get("/api/mini/manga", wrap(async (q, r) => { // bitta manga: ma'lumot, bobl
   const id = +q.query.id || 0, t = str(q.query.t, 12).toLowerCase(), sl = str(q.query.s, 120).toLowerCase();
   let mg = id ? await M.findOne({ _id: id }) : null;
   if (!mg && sl) { const l = await M.find({}, { projection: { title: 1, type: 1 } }).toArray(); const f = l.find(x => (!t || String(x.type).toLowerCase() == t) && slug(x.title) == sl) || l.find(x => slug(x.title) == sl); if (f) mg = await M.findOne({ _id: f._id }); }
-  if (!mg) return r.status(404).json({ error: "Manga topilmadi" });
+  if (!mg || (mg.off && viewer(q) !== 99)) return r.status(404).json({ error: "Manga topilmadi" });
   if (mg.age >= 18 && !(viewer(q) >= 18)) return r.status(403).json({ error: "Bu manga 18+. AniManxwa ilovasida tug'ilgan sanangizni kiriting", need: "age", title: mg.title });
   const cs = [...(mg.chapters || [])].sort((a, b) => a.num - b.num).map(c => ({ id: c.id, num: c.num, title: c.title || "", vip: c.vip ? 1 : 0 })); let prog = null;
   const gs = gsess(q); if (gs && gs.g) { const a = await G.findOne({ _id: gs.g }, { projection: { data: 1 } }), rc = a && a.data && a.data.rc && a.data.rc[mg._id]; if (rc) { let best = null; for (const k in rc) if (!best || (rc[k].t || 0) > (best.t || 0)) best = { cid: +k, ...rc[k] }; prog = best; } }
@@ -154,7 +154,8 @@ app.put("/api/admin/coin", adm(1), wrap(async (q, r) => { // "Obuna tarifi": nar
 }));
 app.post("/api/coins/notif", wrap(async (q, r) => { const xu = String(q.headers["x-uid"] || ""); if (/^\d{10,40}$/.test(xu)) await D.updateOne({ _id: xu }, { $set: { cn: (q.body || {}).on !== false } }, { upsert: true }); r.json({ ok: 1 }); }));
 app.get("/api/chapter/:m/:c", wrap(async (q, r) => {
-  const mid = +q.params.m, cid = +q.params.c, mg = await M.findOne({ _id: mid }, { projection: { age: 1, chapters: 1, owner: 1 } }), v = viewer(q);
+  const mid = +q.params.m, cid = +q.params.c, mg = await M.findOne({ _id: mid }, { projection: { age: 1, chapters: 1, owner: 1, off: 1 } }), v = viewer(q);
+  if (mg && mg.off && v !== 99) return r.status(404).json({ error: "Manga topilmadi" });
   if (mg && mg.age >= 18 && !(v >= 18)) return r.status(403).json({ error: "Bu manga 18+. Ko'rish uchun 18 yoshdan katta bo'lib, akkauntga kiring", need: "login" });
   let coins = null;
   if (mg && v !== 99) { // adminlar uchun cheklov yo'q
@@ -423,7 +424,7 @@ const learnGenres = async (gs, age) => {
   if (ch) await C.updateOne({ _id: "genres" }, { $set: { list: l } }, { upsert: true });
 };
 app.get("/api/genres", wrap(async (q, r) => { const d = await C.findOne({ _id: "genres" }), v = viewer(q); r.set("Cache-Control", "private, no-cache").json({ list: ((d && d.list) || []).filter(x => !(x.a >= 18) || v >= 18).map(x => x.g) }); }));
-app.put("/api/admin/manga/:id", admTr(1), ownTr, wrap(async (q, r) => { const c = clean(q.body || {}); await M.updateOne({ _id: +q.params.id }, { $set: c }); await learnGenres(c.genres, c.age === undefined ? (await M.findOne({ _id: +q.params.id }, { projection: { age: 1 } }) || {}).age : c.age); r.json({ ok: 1 }); }));
+app.put("/api/admin/manga/:id", admTr(1), ownTr, wrap(async (q, r) => { const c = clean(q.body || {}); if (q.tr) delete c.off; await M.updateOne({ _id: +q.params.id }, { $set: c }); await learnGenres(c.genres, c.age === undefined ? (await M.findOne({ _id: +q.params.id }, { projection: { age: 1 } }) || {}).age : c.age); r.json({ ok: 1 }); }));
 app.delete("/api/admin/manga/:id", admTr(1), ownTr, wrap(async (q, r) => {
   const id = +q.params.id, mg = await M.findOne({ _id: id }, { projection: { cover: 1 } }), pgs = await P.find({ mid: id }).toArray(), rls = await RL.find({ mid: id }).toArray();
   await mediaDel([].concat(...pgs.map(x => x.pages || []), mg && mg.cover ? [mg.cover] : [], rls.map(x => x.src)));
@@ -433,7 +434,7 @@ app.post("/api/admin/manga/:id/chapter", admTr(1), ownTr, wrap(async (q, r) => {
   const b = q.body || {}, mid = +q.params.id, cid = Date.now();
   const pages = (Array.isArray(b.pages) ? b.pages : []).slice(0, 2000).map(p => ({ u: str(p.u || p, 500), w: num(p.w), h: num(p.h) }));
   if (!pages.length) return r.status(400).json({ error: "Sahifalar yo'q" });
-  const ch = { id: cid, num: num(b.num), vol: num(b.vol), season: num(b.season), title: str(b.title, 120), vip: b.vip ? 1 : 0, at: cid };
+  const ch = { id: cid, num: num(b.num), ...(num(b.to) > num(b.num) ? { to: num(b.to) } : {}), vol: num(b.vol), season: num(b.season), title: str(b.title, 120), vip: b.vip ? 1 : 0, at: cid };
   const u = await M.updateOne({ _id: mid }, { $push: { chapters: ch } });
   if (!u.matchedCount) return r.status(404).json({ error: "Manga topilmadi" });
   await P.insertOne({ _id: cid, mid, pages }); notifyChapter(await M.findOne({ _id: mid }), ch); r.json({ id: cid });
@@ -443,6 +444,7 @@ app.post("/api/admin/manga/:id/chapter", admTr(1), ownTr, wrap(async (q, r) => {
 app.put("/api/admin/manga/:id/chapter/:cid", admTr(1), ownTr, wrap(async (q, r) => {
   const mid = +q.params.id, cid = +q.params.cid, b = q.body || {}, set = {};
   if (b.num !== undefined) set["chapters.$.num"] = num(b.num);
+  if (b.to !== undefined) set["chapters.$.to"] = num(b.to) > num(b.num) ? num(b.to) : 0;
   if (b.vol !== undefined) set["chapters.$.vol"] = num(b.vol);
   if (b.season !== undefined) set["chapters.$.season"] = num(b.season);
   if (b.title !== undefined) set["chapters.$.title"] = str(b.title, 120);
@@ -570,7 +572,7 @@ app.post("/api/admin/pushtest", adm(1), wrap(async (q, r) => {
 
 // --- bildirishnomalar: qo'lda (admin) va avtomatik (saqlangan mangaga yangi bob) ---
 let db0 = null, chapterHook = null; // bot.js ulangach to'ldiriladi: kanal/guruh postlari uchun
-const notifyChapter = (mg, ch) => {
+const notifyChapter = (mg, ch) => { if (mg && mg.off) return;
   if (chapterHook) try { chapterHook(mg, ch); } catch (e) { console.error("chapterHook:", e.message); }
   else db0.collection("chq").insertOne({ mid: mg._id, ch, at: Date.now() }).catch(e => console.error("navbat:", e.message)); // bot boshqa serverda: kanal posti navbatga
   N.insertOne({ at: Date.now(), kind: "chap", to: "saved", mid: mg._id, title: mg.title, type: mg.type, num: ch.num }).catch(e => console.error("notif:", e.message));

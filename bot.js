@@ -39,7 +39,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   // ---- server qayta ishga tushsa (deploy, xotira to'lishi) yarim qolgan ish bazadan tiklanadi ----
   const persist = (id, s) => {
     if (!s || s.step != "files" || !s.mg) return;
-    C.updateOne({ _id: "sess:" + id }, { $set: { mgId: s.mg._id, by: s.by || null, num: s.num, multi: !!s.multi, vip: !!s.vip, step: "files", wantSave: !!s.wantSave, at: Date.now(), files: s.files.map(f => ({ mid: f.mid, fid: f.fid, did: f.did, name: f.name, kind: f.kind, size: f.size, big: f.big, n: f.n, done: !!f.done })) } }, { upsert: true }).catch(e => console.error("persist:", e.message));
+    C.updateOne({ _id: "sess:" + id }, { $set: { mgId: s.mg._id, by: s.by || null, num: s.num, to: s.to || 0, multi: !!s.multi, vip: !!s.vip, step: "files", wantSave: !!s.wantSave, at: Date.now(), files: s.files.map(f => ({ mid: f.mid, fid: f.fid, did: f.did, name: f.name, kind: f.kind, size: f.size, big: f.big, n: f.n, done: !!f.done })) } }, { upsert: true }).catch(e => console.error("persist:", e.message));
   };
 
   // ---- jarayon haqida xabar berish, xatolarni ko'rsatish ----
@@ -60,7 +60,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return all.find(x => x.type.toLowerCase() == type && slug(x.title) == s) || all.find(x => slug(x.title) == s) || all.find(x => String(x._id) == s) || null;
   }
   const info = mg => {
-    const ns = (mg.chapters || []).map(c => c.num).sort((a, b) => a - b), next = ns.length ? Math.floor(ns[ns.length - 1]) + 1 : 1;
+    const ns = (mg.chapters || []).map(c => c.to || c.num).sort((a, b) => a - b), next = ns.length ? Math.floor(ns[ns.length - 1]) + 1 : 1;
     return { next, text: `${esc(mg.type)} topildi: <b>${esc(mg.title)}</b> ✓\nMavjud boblar: ${ns.length ? ns.join(", ") : "yo'q"}\n\nYangi bob raqamini kiriting (masalan: ${next}):` };
   };
 
@@ -306,10 +306,10 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       if (fail) throw fail;
       const cid = Date.now();
       await P.insertOne({ _id: cid, mid: s.mg._id, pages: all.map((x, i) => ({ u: urls[i], w: x.w, h: x.h })) });
-      await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: s.num, vol: 0, season: 0, title: "", vip: s.vip ? 1 : 0, at: cid } } });
+      await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: s.num, ...(s.to ? { to: s.to } : {}), vol: 0, season: 0, title: "", vip: s.vip ? 1 : 0, at: cid } } });
       if (notifyChapter) notifyChapter(s.mg, { num: s.num });
       const link = (SITE ? SITE + "/" : "animanxwa://") + `${s.mg.type.toLowerCase()}/${slug(s.mg.title) || s.mg._id}/${s.num}`;
-      await say(id, `${esc(s.mg.title)} ga\n<b>${s.num}-bob yuklandi ✓</b>\nHavola: ${link}`);
+      await say(id, `${esc(s.mg.title)} ga\n<b>${s.num}${s.to ? "-" + s.to : ""}-bob yuklandi ✓</b>\nHavola: ${link}`);
       if (s.by) modNotice(s, `📤 <b>${esc((await accOf(s.by.slice(2)) || {}).name || s.by)}</b> (${s.by}): «${esc(s.mg.title)}» ga ${s.num}-bobni yukladi`);
       reset(id);
     } catch (e) { s.busy = false; s.wantSave = false; persist(id, s); say(id, "Xato: " + esc(e.message) + "\nQayta urinish uchun «Saqlash ✓» ni bosing.", SAVEKB); }
@@ -318,11 +318,12 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   // ---- xabarlar ----
   function setNum(id, s, t) {
     if (!s.mg) return say(id, "Avval havola kiriting.");
-    const n = parseFloat(String(t).replace(",", "."));
+    const rg = !s.multi && String(t).trim().match(/^(\d+)\s*-\s*(\d+)$/), n = rg ? +rg[1] : parseFloat(String(t).replace(",", "."));
+    const to = rg && +rg[2] > n ? +rg[2] : 0;
     if (!isFinite(n) || n < 0) return say(id, "Raqam kiriting (masalan: 4).");
-    if (!s.multi && (s.mg.chapters || []).some(c => c.num == n)) return say(id, `${n}-bob allaqachon mavjud. Boshqa raqam kiriting.`);
-    s.num = n; s.step = "vip";
-    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}-bob${s.multi ? " (va keyingilari)" : ""}</b>\nBob turi qanday bo'lsin?`, [[{ text: "🔒 Obuna", callback_data: "vip:1" }, { text: "🆓 Bepul", callback_data: "vip:0" }]]);
+    if (!s.multi && (s.mg.chapters || []).some(c => n <= (c.to || c.num) && (to || n) >= c.num)) return say(id, `${n}-bob allaqachon mavjud. Boshqa raqam kiriting.`);
+    s.num = n; s.to = to; s.step = "vip";
+    return say(id, `<b>${esc(s.mg.title)}</b> — <b>${n}${to ? "-" + to : ""}-bob${s.multi ? " (va keyingilari)" : ""}</b>\nBob turi qanday bo'lsin?`, [[{ text: "🔒 Obuna", callback_data: "vip:1" }, { text: "🆓 Bepul", callback_data: "vip:0" }]]);
   }
   function askFiles(id, s) {
     const n = s.num, tag = s.vip ? "🔒 Obuna" : "🆓 Bepul";
@@ -510,7 +511,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         if (SS.has(id)) continue;
         const mg = await M.findOne({ _id: d.mgId }), todo = (d.files || []).filter(f => !f.done);
         if (!mg || (!todo.length && !d.wantSave)) { await C.deleteOne({ _id: d._id }); continue; }
-        const s = Object.assign(fresh(), { mg, by: d.by || null, step: "files", num: d.num, multi: d.multi, vip: d.vip, wantSave: d.wantSave && todo.length > 0 });
+        const s = Object.assign(fresh(), { mg, by: d.by || null, step: "files", num: d.num, to: d.to || 0, multi: d.multi, vip: d.vip, wantSave: d.wantSave && todo.length > 0 });
         SS.set(id, s); say(id, `♻️ Server yangilandi. «${esc(mg.title)}»: ${todo.length} ta fayl avtomatik qayta tayyorlanmoqda${d.wantSave ? ", tayyor bo'lgach o'zi saqlaydi" : ""}.`);
         for (const f of todo) enqueue(id, s, { ...f, out: null, resumed: true });
       } catch (e) { console.error("restore:", e.message); }
