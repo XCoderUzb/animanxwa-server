@@ -536,7 +536,20 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const kanal = require("./kanal")({ tg, say, esc, ADMINS, C, db, M, sharp, TOKEN, slug, accOf, loader }); // kanal/guruh postlari va «Bot orqali o'qish»
   const menyu = require("./menyu")({ tg, say, esc, ADMINS, C, db, M, P, sharp, dl, up, bz, slug, reset, beginUpload, uploader, isTr, accOf, getPolicy, loader, kanal, tarjimaAccess: access, tarjimaDenied: denied, tarjima: () => tarjima }); // /start menyu, profil, bildirishnoma, tarjimon yuklashi
   const medit = require("./mangaedit")({ app, tg, say, ADMINS, dl, db }); // /MangaEdit
+  const TG_GIVE = new Map(); // tanga berish: admin id -> { uid }
+  async function giveHandle(u) {
+    const q = u.callback_query, m = u.message, from = q ? q.from : m && m.from; if (!from || !ADMINS.has(String(from.id))) return false;
+    const id = q ? q.message && q.message.chat.id : m.chat.id, t = q ? "" : (m.text || "").trim();
+    if ((q && q.data === "tg:start") || /^\/tanga(@\w+)?$/i.test(t)) { if (q) tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {}); TG_GIVE.set(id, {}); await say(id, "🪙 Foydalanuvchining ID raqamini yuboring (ilova profilidagi ID). Bekor: /cancel"); return true; }
+    const s = !q && TG_GIVE.get(id); if (!s) return false;
+    if (t.startsWith("/")) { TG_GIVE.delete(id); return false; }
+    if (!s.uid) { const uid = t.replace(/\s/g, ""); if (!/^\d{10,40}$/.test(uid)) { await say(id, "ID faqat raqamlardan iborat. Qayta yuboring."); return true; } s.uid = uid; await say(id, "Nechta tanga berilsin?"); return true; }
+    try { const x = await require("./tanga")(db, s.uid, t); TG_GIVE.delete(id); await say(id, `✅ ${x.n} tanga berildi.${x.tgSent ? " Telegramga xabar ketdi." : " Xabar ilova bildirishnomasida ko'rinadi."}${x.login ? "" : " Tanga akkauntga kirgach qo'shiladi."}`); }
+    catch (e) { await say(id, "❌ " + esc(e.message)); }
+    return true;
+  }
   async function handle(u) {
+    if (await giveHandle(u).catch(e => (console.error("tanga:", e), false))) return;
     if (await medit.handle(u).catch(e => (console.error("medit:", e), false))) return;
     if (await tarjima.handle(u).catch(e => (console.error("tarjima:", e), false))) return;
     if (await kanal.handle(u).catch(e => (console.error("kanal:", e), false))) return;

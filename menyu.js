@@ -109,7 +109,7 @@ module.exports = function (X) {
     const stopped = BC.get("stop:" + job._id); BC.delete("stop:" + job._id); await C.deleteOne({ _id: key }).catch(() => {});
     await show(true); return say(job.admin, `${stopped ? "⛔ To'xtatildi" : "✅ Bildirishnoma yuborildi"}: ${job.ok} ta qabul qildi, ${job.blocked} ta botni bloklagan, ${job.fail} ta xato.`);
   }
-  const bcAsk = id => say(id, "📣 <b>Bildirishnoma</b>\nKimlarga yuboramiz?", [[B("👥 Hamma uchun", "m:bcw:all"), B("🛡 Adminlar uchun", "m:bcw:adm")], [B("✖️ Bekor", "m:bx")]]);
+  const bcAsk = id => say(id, "📣 <b>Bildirishnoma</b>\nKimlarga yuboramiz?", [[B("👥 Hamma uchun", "m:bcw:all"), B("🛡 Adminlar uchun", "m:bcw:adm")], [B("🪙 Tanga berish", "tg:start")], [B("✖️ Bekor", "m:bx")]]);
   async function bcPreview(id, st) {
     await tg("copyMessage", { chat_id: id, from_chat_id: st.src.chat, message_id: st.src.mid, ...(st.btns.length ? { reply_markup: bcKb(st.btns) } : {}) }).catch(e => say(id, "Ko'rinishni ko'rsatib bo'lmadi: " + esc(e.message)));
     const n = { adm: "adminlarga", all: "hammaga", reg: "ro'yxatdan o'tganlarga", trn: "tarjimonlarga" }[st.aud], ids = await audience(st.aud); st.n = ids.length;

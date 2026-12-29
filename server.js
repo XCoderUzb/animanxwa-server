@@ -346,7 +346,7 @@ app.delete("/api/comments/:id", wrap(async (q, r) => { // o'zining fikrini yoki 
 }));
 
 // ================= REELS (qisqa videolar): har biri biror mangaga bog'langan =================
-app.get("/api/v", (q, r) => r.json({ build: "2026-12-09", reels: true, replies: true })); // server yangilanganini tekshirish uchun
+app.get("/api/v", (q, r) => r.json({ build: "2026-12-30", reels: true, replies: true })); // server yangilanganini tekshirish uchun
 app.get("/api/reels", wrap(async (q, r) => { // tasodifiy tartib; ko'rilganlar (ex) qayta chiqmaydi
   const ex = String(q.query.ex || "").split(",").filter(x => /^[a-f0-9]{6,20}$/.test(x)).slice(0, 300);
   const l = await RL.aggregate([{ $match: { status: { $ne: "pending" }, _id: { $nin: ex } } }, { $sample: { size: 30 } }]).toArray();
@@ -593,9 +593,10 @@ app.post("/api/dev", wrap(async (q, r) => {
   const b = q.body || {}, id = str(b.uid, 40); if (!/^\d{10,40}$/.test(id)) return r.status(400).json({ error: "uid" });
   await D.updateOne({ _id: id }, { $set: { saved: (Array.isArray(b.saved) ? b.saved : []).slice(0, 500).map(Number).filter(Number.isFinite), at: Date.now(), build: num(b.build), ...(typeof b.token == "string" && b.token.length > 20 ? { token: str(b.token, 400) } : {}) }, $setOnInsert: { first: Date.now() } }, { upsert: true }); r.json({ ok: 1 });
 }));
+app.post("/api/admin/coins/give", adm(2), wrap(async (q, r) => { const b = q.body || {}; try { r.json(await require("./tanga")(db0, b.uid, b.n)); } catch (e) { r.status(400).json({ error: e.message }); } }));
 app.get("/api/notif", wrap(async (q, r) => {
   const dv = await D.findOne({ _id: str(q.query.uid, 40) }), sv = dv ? dv.saved : [];
-  r.json((await N.find({ $or: [{ to: "all" }, { to: "saved", mid: { $in: sv } }] }).sort({ at: -1 }).limit(30).toArray()).map(n => ({ ...n, id: String(n._id), _id: undefined })));
+  r.json((await N.find({ $or: [{ to: "all" }, { to: str(q.query.uid, 40) || "-" }, { to: "saved", mid: { $in: sv } }] }).sort({ at: -1 }).limit(30).toArray()).map(n => ({ ...n, id: String(n._id), _id: undefined })));
 }));
 app.post("/api/admin/notify", adm(1), wrap(async (q, r) => {
   const b = q.body || {}; if (!str(b.title, 120).trim() && !str(b.body, 1000).trim()) return r.status(400).json({ error: "Matn yozing" });
