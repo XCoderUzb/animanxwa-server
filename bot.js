@@ -616,7 +616,10 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     }
     const m = u.message;
     if (m && m.chat.type === "private" && m.from && ADMINS.has(String(m.from.id)) && /^\/holat(@\w+)?\s*$/i.test(m.text || "")) {
-      return say(m.chat.id, `${LOCAL ? "💻 Kompyuteringiz online" : "☁️ Bot serverda ishlayapti (kompyuter o'chiq)"}\nRAM: ${mb()} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq · Sessiyalar: ${SS.size}`);
+      const w = await tg("getWebhookInfo").catch(() => ({}));
+      let host = "yo'q"; try { host = new URL(w.url).host; } catch (e) {}
+      const ver = (process.env.RAILWAY_GIT_COMMIT_SHA || process.env.RENDER_GIT_COMMIT || "").slice(0, 7) || "noma'lum";
+      return say(m.chat.id, `Kod versiyasi: <code>${ver}</code>\nWebhook: ${esc(host)}\nOxirgi xato: ${esc(w.last_error_message || "yo'q")}\n${LOCAL ? "💻 Kompyuteringiz online" : "☁️ Bot serverda ishlayapti (kompyuter o'chiq)"}\nRAM: ${mb()} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq · Sessiyalar: ${SS.size}`);
     }
     // /server: markaziy api.js dan server manzilini qayta o'qiydi va ishlayotganini tekshiradi
     if (m && m.chat.type === "private" && m.from && ADMINS.has(String(m.from.id)) && /^\/server(@\w+)?\s*$/i.test(m.text || "")) {
@@ -678,7 +681,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   else {
     pcOnline().then(async on => { if (on) return; await hook(); console.log("Telegram webhook o'rnatildi, adminlar:", ADMINS.size); tell("🔄 Bot ishga tushdi ✓ (server qayta yuklangan bo'lishi mumkin; jarayon to'xtagan bo'lsa havolani qayta yuboring)"); }).catch(e => console.error("setWebhook xato:", e.message));
     // kompyuter o'chsa, botni serverga qaytaradi
-    setInterval(async () => { try { if (await pcOnline()) return; const w = await tg("getWebhookInfo"); if (!w.url) { await hook(); tell("☁️ Kompyuter o'chdi, bot yana serverda"); } } catch (e) { console.error("webhook qaytarish:", e.message); } }, 60000);
+    setInterval(async () => { try { if (await pcOnline()) return; const w = await tg("getWebhookInfo"); const railway = !!(process.env.RAILWAY_PUBLIC_DOMAIN || process.env.RAILWAY_STATIC_URL); // Railway asosiy bot: webhook boshqa manzilga o'tib qolsa qaytarib oladi
+      if (!w.url) { await hook(); tell("☁️ Kompyuter o'chdi, bot yana serverda"); }
+      else if (railway && w.url !== base + "/tg/" + SECRET) { await hook(); console.log("Webhook qayta o'rnatildi (boshqa manzilga o'tib qolgan edi)"); } } catch (e) { console.error("webhook qaytarish:", e.message); } }, 60000);
   }
   return { onChapter: kanal.onChapter }; // server har bir yangi bobdan keyin shuni chaqiradi
 };
