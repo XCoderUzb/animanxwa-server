@@ -340,6 +340,17 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const TARIFFS0 = [{ id: "t7", name: "7 kunlik test", price: 5000, coins: 500 }, { id: "t30", name: "1 oylik", price: 10000, coins: 1500 }, { id: "t60", name: "2 oylik", price: 18000, coins: 2500 }, { id: "t90", name: "3 oylik", price: 27000, coins: 5000 }, { id: "t180", name: "6 oylik", price: 55000, coins: 10000 }, { id: "t365", name: "1 yillik", price: 100000, coins: 22000 }];
   const getTariffs = async () => { const d = await C.findOne({ _id: "coin" }); return (d && d.v && d.v.tariffs) || TARIFFS0; };
   const money = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+  const daysOf = t => { if (!t) return 0; if (t.days != null) return +t.days || 0; const m = /(\d+)\s*(kun|oy|yil)/i.exec(t.name || ""); return m ? m[1] * { kun: 1, oy: 30, yil: 365 }[m[2].toLowerCase()] : 0; };
+  const tfText = t => `${t.coins} tanga${daysOf(t) ? " + " + daysOf(t) + " kun obuna" : ""}`;
+  async function pickTariff(cid, tf) { // tanlangan tarif: narx va to'lov ma'lumoti
+    await TU.updateOne({ _id: cid }, { $set: { tf }, $setOnInsert: { first: Date.now() } }, { upsert: true });
+    await say(cid, `🪙 <b>${esc(tf.name)}</b>: ${tfText(tf)}\nNarxi: <b>${money(tf.price)} so'm</b>\n\nPastdagi ma'lumot bo'yicha to'lov qiling, so'ng «To'ladim» ni bosing.`);
+    await sendPayInfo(cid);
+  }
+  async function showTariffs(cid) {
+    const tfs = await getTariffs();
+    await say(cid, "🪙 <b>Tarif sotib olish</b>\nTarifni tanlang:", tfs.map(x => [{ text: `${x.name} — ${tfText(x)} — ${money(x.price)} so'm`, callback_data: "tf:" + x.id }]));
+  }
   async function grantCoins(uid, n) { // akkaunt bo'lsa hamyoniga, bo'lmasa ID bo'yicha kutib turadi (akkauntga kirganda qo'shiladi)
     const ACC = db.collection("acc"), a = uid ? await ACC.findOne({ uid }) : null;
     if (a) await ACC.updateOne({ _id: a._id }, { $inc: { "w.p": n } }); else await D.updateOne({ _id: uid }, { $inc: { cp: n } }, { upsert: true });
@@ -392,23 +403,24 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       const q = u.callback_query, from = q.from.id, data = q.data || "", cid = q.message && q.message.chat.id;
       if (!/^(paid|skip|g:|gc:|d:|tf:)/.test(data) || !cid) return false;
       tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {});
-      if (data == "paid") { await TU.updateOne({ _id: cid }, { $set: { st: "chek" }, $setOnInsert: { first: Date.now() } }, { upsert: true }); await say(cid, "Chekni yuboring (rasm, fayl yoki video)."); return true; }
+      if (data == "paid") { const tu = await TU.findOne({ _id: cid }); if (!tu || !tu.tf) { await showTariffs(cid); return true; } await TU.updateOne({ _id: cid }, { $set: { st: "chek" }, $setOnInsert: { first: Date.now() } }, { upsert: true }); await say(cid, "Chekni yuboring (rasm, fayl yoki video)."); return true; }
       if (data == "skip") { const t = await TU.findOne({ _id: cid }); if (t && t.st == "izoh") await finishReq(cid, t, ""); return true; }
       if (data.startsWith("tf:")) { // foydalanuvchi tanga paketini tanlaydi
-        const tf = (await getTariffs()).find(x => x.id == data.slice(3)); if (data == "tf:_") { await sendPayInfo(cid); return true; } if (!tf) { await say(cid, "Paket topilmadi, /start dan qayta boshlang."); return true; }
-        await TU.updateOne({ _id: cid }, { $set: { tf }, $setOnInsert: { first: Date.now() } }, { upsert: true });
-        await say(cid, `🪙 <b>${esc(tf.name)}</b>: ${tf.coins} tanga\nNarxi: <b>${money(tf.price)} so'm</b>\n\nPastdagi ma'lumot bo'yicha to'lov qiling, so'ng «To'ladim» ni bosing.`); await sendPayInfo(cid); return true;
+        const tf = (await getTariffs()).find(x => x.id == data.slice(3)); if (!tf) { await showTariffs(cid); return true; }
+        await pickTariff(cid, tf); return true;
       }
       if (!ADMINS.has(String(from))) return true;
       const rid = data.slice(data.startsWith("gc:") ? 3 : 2), req = await PQ.findOne({ _id: rid });
       if (!req) { await say(cid, "So'rov topilmadi."); return true; }
       if (req.status != "new") { await say(cid, "Bu chek allaqachon ko'rib chiqilgan: " + (req.status == "done" ? "obuna berilgan ✅" : "bekor qilingan ✕")); return true; }
-      if (data.startsWith("gc:")) { // paketdagi tangani berish
-        const n = (req.tf && req.tf.coins) || 0; if (!n) { await say(cid, "Bu so'rovda paket yo'q."); return true; }
-        await grantCoins(req.uid, n); await PQ.updateOne({ _id: rid }, { $set: { status: "done", coins: n, by: from, end: Date.now() } });
+      if (data.startsWith("gc:")) { // tarifda yozilgan hamma narsani (tanga + obuna) bitta bosishda berish
+        const n = (req.tf && req.tf.coins) || 0, days = daysOf(req.tf); if (!n) { await say(cid, "Bu so'rovda tarif yo'q."); return true; }
+        const took = await PQ.updateOne({ _id: rid, status: "new" }, { $set: { status: "done", coins: n, days, by: from, end: Date.now() } }); // ikki admin bir vaqtda bossa ham bir marta beriladi
+        if (!took.modifiedCount) { await say(cid, "Bu chek allaqachon ko'rib chiqilgan."); return true; }
+        await grantCoins(req.uid, n); const until = days ? await grant(from, req, days) : 0;
         tg("editMessageReplyMarkup", { chat_id: cid, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {});
-        await tg("sendMessage", { chat_id: req.tg, text: `Chekingiz qabul qilindi ✅\nHisobingizga <b>${n} tanga</b> qo'shildi 🪙`, parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "Ilovaga qaytish", url: SITEBASE + "/Profile" }]] } }).catch(() => {});
-        await say(cid, `✅ Berildi: ${esc(req.name || "")} (ID ${req.uid}) — ${n} tanga.`); return true;
+        await tg("sendMessage", { chat_id: req.tg, text: `Chekingiz qabul qilindi ✅\nHisobingizga <b>${n} tanga</b> qo'shildi 🪙${until ? `\nObuna <b>${fd(until)}</b> gacha amal qiladi.` : ""}`, parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "Ilovaga qaytish", url: SITEBASE + "/Profile" }]] } }).catch(() => {});
+        await say(cid, `✅ Berildi: ${esc(req.name || "")} (ID ${req.uid}) — ${n} tanga${days ? `, ${days} kun obuna (${fd(until)} gacha)` : ""}.`); return true;
       }
       if (data.startsWith("g:")) { await TU.updateOne({ _id: cid }, { $set: { st: "days", req: rid, am: q.message.message_id }, $setOnInsert: { first: Date.now() } }, { upsert: true }); await say(cid, "Necha kunga bermoqchisiz foydalanuvchiga obunani?\n(faqat raqam yozing, masalan: 30 · bekor qilish: /cancel)"); return true; }
       await PQ.updateOne({ _id: rid }, { $set: { status: "denied", by: from, end: Date.now() } });
@@ -430,10 +442,11 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       await TU.updateOne({ _id: m.from.id }, { $set: { uid: doc.uid, name, username: m.from.username || "" }, $setOnInsert: { first: Date.now() } }, { upsert: true }); // to'lov uchun ham shu ID ishlaydi
       await say(id, "✅ Kirish tasdiqlandi, <b>" + esc(name) + "</b>!\nEndi AniManxwa ilovasiga qayting, u o'zi kiradi."); return true;
     }
-    const sm = /^\/start\s+Obuna_(\d{10,40})\s*$/i.exec(text);
-    if (sm) { await TU.updateOne({ _id: id }, { $set: { uid: sm[1], name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" "), username: m.from.username || "", st: null, at: Date.now() }, $setOnInsert: { first: Date.now() } }, { upsert: true });
-      const tfs = await getTariffs(); await TU.updateOne({ _id: id }, { $unset: { tf: "" } });
-      await say(id, "🪙 <b>Tanga sotib olish</b>\nBitta tanga = bitta bob. Paketni tanlang:", [...tfs.map(x => [{ text: `${x.name} — ${x.coins} tanga — ${money(x.price)} so'm`, callback_data: "tf:" + x.id }]), [{ text: "To'lovni to'g'ridan-to'g'ri qilaman", callback_data: "tf:_" }]]); return true; }
+    const sm = /^\/start\s+Obuna_(?:Tarif_(\d{1,2})_User_ID_)?(\d{10,40})\s*$/i.exec(text);
+    if (sm) { await TU.updateOne({ _id: id }, { $set: { uid: sm[2], name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" "), username: m.from.username || "", st: null, at: Date.now() }, $unset: { tf: "" }, $setOnInsert: { first: Date.now() } }, { upsert: true });
+      const tf = sm[1] ? (await getTariffs())[+sm[1] - 1] : null;
+      if (tf) await pickTariff(id, tf); else await showTariffs(id);
+      return true; }
     if (adm && /^\/tolov\b/i.test(text)) { await TU.updateOne({ _id: id }, { $set: { st: "payimg" }, $setOnInsert: { first: Date.now() } }, { upsert: true }); const c = await payCfg(); await say(id, "💳 To'lov ma'lumotini sozlash: rasm yuboring (karta rasmi), rasm tagiga (izoh) karta raqami va ko'rsatmani yozing.\nQalin, kursiv va h.k. uchun Telegram formatidan yoki HTML teglaridan foydalaning, masalan: &lt;b&gt;matnim&lt;/b&gt;, &lt;code&gt;karta raqami&lt;/code&gt; (bosilsa nusxalanadi).\nBekor qilish: /cancel" + (c.caption ? "\n\nHozirgi matn:\n" + esc(c.caption) : "")); return true; }
     const om = adm && /^\/obuna\s+(\d{10,40})\s+(\d{1,4})\s*$/i.exec(text);
     if (om) { const until = await grant(id, { uid: om[1] }, +om[2]); await say(id, `✅ ${om[1]} ga ${om[2]} kunga obuna berildi (${fd(until)} gacha).`); return true; }
@@ -468,9 +481,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const rid = crypto.randomBytes(5).toString("hex"), d = t.uid ? await D.findOne({ _id: t.uid }) : null;
     await PQ.insertOne({ _id: rid, tf: t.tf || null, tg: id, uid: t.uid || "", name: t.name || "", username: t.username || "", comment, status: "new", at: Date.now() });
     await setSt(id, null);
-    await say(id, t.tf ? "Chekingiz qabul qilindi, 1-2 soatlarda hisobingizga tangalar qo'shib beriladi" : "Chekingiz qabul qilindi, 1-2 soatlarda hisobingizga obuna o'rnatib beriladi");
-    const cap = `🧾 Yangi chek\nFoydalanuvchi: ${t.name || "-"}${t.username ? " (@" + t.username + ")" : ""}\nTelegram ID: ${id}\nIlova ID: ${t.uid || "-"}\nHozirgi obuna: ${d && d.premium > Date.now() ? fd(d.premium) + " gacha" : "yo'q"}\n${t.tf ? "Paket: " + t.tf.name + " — " + t.tf.coins + " tanga — " + t.tf.price + " so'm\n" : ""}Izoh: ${comment || "-"}`;
-    const kb = { inline_keyboard: [...(t.tf ? [[{ text: `✅ ${t.tf.coins} tanga ber`, callback_data: "gc:" + rid }]] : []), [{ text: "Obuna berish (kun)", callback_data: "g:" + rid }, { text: "Bekor qilish", callback_data: "d:" + rid }]] };
+    await say(id, "Chekingiz qabul qilindi, 1-2 soatlarda tarifingiz hisobingizga qo'shib beriladi");
+    const cap = `🧾 Yangi chek\nFoydalanuvchi: ${t.name || "-"}${t.username ? " (@" + t.username + ")" : ""}\nTelegram ID: ${id}\nIlova ID: ${t.uid || "-"}\nHozirgi obuna: ${d && d.premium > Date.now() ? fd(d.premium) + " gacha" : "yo'q"}\n${t.tf ? "Tarif: " + t.tf.name + " — " + tfText(t.tf) + " — " + t.tf.price + " so'm\n" : ""}Izoh: ${comment || "-"}`;
+    const kb = { inline_keyboard: [...(t.tf ? [[{ text: `✅ ${tfText(t.tf)} ber`, callback_data: "gc:" + rid }]] : []), [{ text: "Bekor qilish", callback_data: "d:" + rid }]] };
     for (const a of ADMINS) tg("copyMessage", { chat_id: a, from_chat_id: id, message_id: t.cm, caption: cap.slice(0, 1000), reply_markup: kb }).catch(e => { console.error("chek:", e.message); say(a, cap, kb.inline_keyboard); });
   }
 

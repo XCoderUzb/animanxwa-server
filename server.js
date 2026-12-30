@@ -149,7 +149,7 @@ app.get("/api/admin/coin", adm(1), wrap(async (q, r) => r.json(await ccfg())));
 app.put("/api/admin/coin", adm(1), wrap(async (q, r) => { // "Obuna tarifi": narxlar va tangalar paketlari
   const b = q.body || {}, c = b.cfg || {}, v = {}, n = x => Math.max(0, Math.min(1e7, Math.floor(+x) || 0));
   for (const k of ["start", "vip", "day", "ten", "tr", "share", "cap", "cap10", "overCap", "serverPush", "maxDay", "pushFrom", "pushTo"]) if (c[k] !== undefined) v[k] = n(c[k]);
-  if (Array.isArray(b.tariffs)) v.tariffs = b.tariffs.slice(0, 20).map((t, i) => ({ id: str(t.id || "t" + i, 12).replace(/[^\w]/g, ""), name: str(t.name, 40), price: n(t.price), coins: n(t.coins) })).filter(t => t.name && t.coins > 0);
+  if (Array.isArray(b.tariffs)) v.tariffs = b.tariffs.slice(0, 20).map((t, i) => ({ id: str(t.id || "t" + i, 12).replace(/[^\w]/g, ""), name: str(t.name, 40), price: n(t.price), coins: n(t.coins), ...(t.days === undefined || t.days === "" ? {} : { days: n(t.days) }) })).filter(t => t.name && t.coins > 0);
   const old = await C.findOne({ _id: "coin" }); await C.updateOne({ _id: "coin" }, { $set: { v: { ...((old && old.v) || {}), ...v } } }, { upsert: true }); CCACHE.t = 0; r.json(await ccfg());
 }));
 app.post("/api/coins/notif", wrap(async (q, r) => { const xu = String(q.headers["x-uid"] || ""); if (/^\d{10,40}$/.test(xu)) await D.updateOne({ _id: xu }, { $set: { cn: (q.body || {}).on !== false } }, { upsert: true }); r.json({ ok: 1 }); }));
