@@ -344,11 +344,42 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     const ACC = db.collection("acc"), a = uid ? await ACC.findOne({ uid }) : null;
     if (a) await ACC.updateOne({ _id: a._id }, { $inc: { "w.p": n } }); else await D.updateOne({ _id: uid }, { $inc: { cp: n } }, { upsert: true });
   }
+  // To'lov matni: qo'lda yozilgan HTML teglari ham, Telegram'ning o'z formati (qalin, kursiv...) ham saqlanadi
+  function htmlOf(text, entities) {
+    const TAG = { bold: "b", italic: "i", underline: "u", strikethrough: "s", spoiler: "tg-spoiler", code: "code", pre: "pre", blockquote: "blockquote", expandable_blockquote: "blockquote expandable", text_link: "a", custom_emoji: "tg-emoji" };
+    const open = {}, close = {};
+    for (const e of [...(entities || [])].sort((a, b) => a.offset - b.offset || b.length - a.length)) {
+      const t = TAG[e.type]; if (!t) continue;
+      const attrs = e.type == "text_link" ? ` href="${String(e.url).replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"` : e.type == "custom_emoji" ? ` emoji-id="${e.custom_emoji_id}"` : "";
+      (open[e.offset] = open[e.offset] || []).push(`<${t}${attrs}>`);
+      (close[e.offset + e.length] = close[e.offset + e.length] || []).unshift(`</${t.split(" ")[0]}>`);
+    }
+    const known = /^<\/?(b|strong|i|em|u|ins|s|strike|del|a|code|pre|blockquote|tg-spoiler|tg-emoji|span)(\s[^<>]*)?>/i;
+    let out = "";
+    for (let i = 0; i <= text.length; i++) {
+      out += (close[i] || []).join("") + (open[i] || []).join("");
+      if (i == text.length) break;
+      const c = text[i];
+      if (c == "<" && !known.test(text.slice(i))) out += "&lt;";
+      else if (c == "&" && !/^&(lt|gt|amp|quot|#\d+|#x[0-9a-f]+);/i.test(text.slice(i))) out += "&amp;";
+      else out += c;
+    }
+    return out;
+  }
   const payCfg = async () => (await C.findOne({ _id: "pay" })) || {};
+  async function sendPay(id, c) { // noto'g'ri HTML bo'lsa xato qaytaradi
+    const kb = { inline_keyboard: [[{ text: "To'ladim✅", callback_data: "paid" }]] };
+    const text = c.caption || "To'lov ma'lumoti hali kiritilmagan. Iltimos, admin bilan bog'laning: https://telegram.me/Shadow_Sxi";
+    if (c.photo) return tg("sendPhoto", { chat_id: id, photo: c.photo, caption: c.caption || "", parse_mode: "HTML", reply_markup: kb });
+    return tg("sendMessage", { chat_id: id, text, parse_mode: "HTML", reply_markup: kb });
+  }
   async function sendPayInfo(id) {
-    const c = await payCfg(), kb = { inline_keyboard: [[{ text: "To'ladim✅", callback_data: "paid" }]] };
-    if (c.photo) return tg("sendPhoto", { chat_id: id, photo: c.photo, caption: c.caption || "", reply_markup: kb });
-    return tg("sendMessage", { chat_id: id, text: c.caption || "To'lov ma'lumoti hali kiritilmagan. Iltimos, admin bilan bog'laning: https://telegram.me/Shadow_Sxi", reply_markup: kb });
+    const c = await payCfg();
+    try { return await sendPay(id, c); } catch (e) { // eski matnda HTML xato bo'lsa, oddiy matn sifatida yuboriladi
+      if (!/parse entities/i.test(e.message)) throw e;
+      const kb = { inline_keyboard: [[{ text: "To'ladim✅", callback_data: "paid" }]] };
+      return c.photo ? tg("sendPhoto", { chat_id: id, photo: c.photo, caption: c.caption, reply_markup: kb }) : tg("sendMessage", { chat_id: id, text: c.caption, reply_markup: kb });
+    }
   }
   async function grant(adminId, req, days) {
     const d = await D.findOne({ _id: req.uid }), from = Math.max(Date.now(), (d && d.premium) || 0), until = from + days * 864e5;
@@ -403,14 +434,16 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (sm) { await TU.updateOne({ _id: id }, { $set: { uid: sm[1], name: [m.from.first_name, m.from.last_name].filter(Boolean).join(" "), username: m.from.username || "", st: null, at: Date.now() }, $setOnInsert: { first: Date.now() } }, { upsert: true });
       const tfs = await getTariffs(); await TU.updateOne({ _id: id }, { $unset: { tf: "" } });
       await say(id, "🪙 <b>Tanga sotib olish</b>\nBitta tanga = bitta bob. Paketni tanlang:", [...tfs.map(x => [{ text: `${x.name} — ${x.coins} tanga — ${money(x.price)} so'm`, callback_data: "tf:" + x.id }]), [{ text: "To'lovni to'g'ridan-to'g'ri qilaman", callback_data: "tf:_" }]]); return true; }
-    if (adm && /^\/tolov\b/i.test(text)) { await TU.updateOne({ _id: id }, { $set: { st: "payimg" }, $setOnInsert: { first: Date.now() } }, { upsert: true }); const c = await payCfg(); await say(id, "💳 To'lov ma'lumotini sozlash: rasm yuboring (karta rasmi), rasm tagiga (izoh) karta raqami va ko'rsatmani yozing. Bekor qilish: /cancel" + (c.caption ? "\n\nHozirgi matn:\n" + esc(c.caption) : "")); return true; }
+    if (adm && /^\/tolov\b/i.test(text)) { await TU.updateOne({ _id: id }, { $set: { st: "payimg" }, $setOnInsert: { first: Date.now() } }, { upsert: true }); const c = await payCfg(); await say(id, "💳 To'lov ma'lumotini sozlash: rasm yuboring (karta rasmi), rasm tagiga (izoh) karta raqami va ko'rsatmani yozing.\nQalin, kursiv va h.k. uchun Telegram formatidan yoki HTML teglaridan foydalaning, masalan: &lt;b&gt;matnim&lt;/b&gt;, &lt;code&gt;karta raqami&lt;/code&gt; (bosilsa nusxalanadi).\nBekor qilish: /cancel" + (c.caption ? "\n\nHozirgi matn:\n" + esc(c.caption) : "")); return true; }
     const om = adm && /^\/obuna\s+(\d{10,40})\s+(\d{1,4})\s*$/i.exec(text);
     if (om) { const until = await grant(id, { uid: om[1] }, +om[2]); await say(id, `✅ ${om[1]} ga ${om[2]} kunga obuna berildi (${fd(until)} gacha).`); return true; }
     if (adm && /^\/cancel/i.test(text) && t && t.st) { await setSt(id, null); await say(id, "Bekor qilindi."); return true; }
     if (t && t.st == "payimg" && adm) {
       if (!m.photo) { await say(id, "Rasm yuboring (izohi bilan)."); return true; }
-      await C.updateOne({ _id: "pay" }, { $set: { photo: m.photo[m.photo.length - 1].file_id, caption: (m.caption || "").slice(0, 1000) } }, { upsert: true });
-      await setSt(id, null); await say(id, "✅ To'lov ma'lumoti saqlandi. Foydalanuvchilarga shunday ko'rinadi:"); await sendPayInfo(id); return true;
+      const nc = { photo: m.photo[m.photo.length - 1].file_id, caption: htmlOf(m.caption || "", m.caption_entities) };
+      try { await sendPay(id, nc); } catch (e) { await say(id, "⚠️ Telegram bu matnni qabul qilmadi (HTML xato bo'lishi mumkin): " + esc(e.message) + "\nRasmni to'g'rilangan izoh bilan qayta yuboring yoki /cancel."); return true; }
+      await C.updateOne({ _id: "pay" }, { $set: nc }, { upsert: true });
+      await setSt(id, null); await say(id, "✅ To'lov ma'lumoti saqlandi. Foydalanuvchilarga yuqoridagidek ko'rinadi."); return true;
     }
     if (t && t.st == "days" && adm) {
       const n = /^\d{1,4}$/.test(text) ? +text : 0; if (n < 1) { await say(id, "Kun sonini raqam bilan yozing (1 dan 3650 gacha). Bekor qilish: /cancel"); return true; }

@@ -87,6 +87,14 @@ module.exports = function (X) {
     const { caption, ...rest } = base; return tg("sendMessage", { ...rest, text: card.text, link_preview_options: { is_disabled: true } });
   }
 
+  // ---------- post turlari (kanal va guruh filtrlari) ----------
+  const F = [["manga", "Manga"], ["manhwa", "Manhwa"], ["manhua", "Manhua"], ["novel", "Novella"], ["ord", "Oddiy"], ["adult", "18+"]];
+  const isOn = (x, k) => k == "adult" ? !!x.adult : x[k] !== false; // eski yozuvlarda 18+ o'chiq, qolganlari yoniq
+  const allows = (x, mg) => isOn(x, mg.age >= 18 ? "adult" : "ord") && isOn(x, typeKey(mg.type));
+  const flip = (x, k) => { if (F.some(f => f[0] == k)) x[k] = !isOn(x, k); };
+  const filterRows = (x, pre) => { const b = F.map(([k, t]) => B(`${isOn(x, k) ? "✅" : "❌"} ${t}`, `${pre}:${k}`)); return [b.slice(0, 2), b.slice(2, 4), b.slice(4, 6)]; };
+  const pairs = a => a.reduce((r, x, i) => (i % 2 ? r[r.length - 1].push(x) : r.push([x]), r), []);
+
   // ---------- kanallarga avtomatik post ----------
   const PEND = new Map();
   function onChapter(mg, ch) { // server har bir yangi bobdan keyin chaqiradi (bot orqali ham, panel orqali ham)
@@ -101,7 +109,7 @@ module.exports = function (X) {
     const event = count - nums.length <= 0 ? "Yangi Manga qo'shildi" : nums.length > 1 ? "Yangi boblar qo'shildi" : "Yangi bob qo'shildi", range = nums.length == 1 ? String(nums[0]) : nums[0] + "-" + nums[nums.length - 1];
     const card = await cardOf(mg, c.tmpl, c.btns, { range, event }), ok = [], bad = [];
     for (const ch of c.list.filter(x => x.on)) {
-      if (mg.age >= 18 && !ch.adult) continue; if (mg.owner && !ch.trs) continue; // 18+ va tarjimon boblari faqat ruxsat berilgan kanallarga
+      if (!allows(ch, mg)) continue; if (mg.owner && !ch.trs) continue; // tur, 18+ va tarjimon boblari faqat ruxsat berilgan kanallarga
       try {
         if (ch.replace) { const olds = await CH.find(ch.replace == 2 ? { chan: ch.id } : { chan: ch.id, mid }).toArray(); for (const o of olds) { await tg("deleteMessage", { chat_id: ch.id, message_id: o.msg }).catch(() => {}); await CH.deleteOne({ _id: o._id }); } }
         const r = await sendCard(ch.id, mg, card); await CH.insertOne({ chan: ch.id, mid, msg: r.message_id, at: Date.now(), delAt: ch.ttl ? Date.now() + ch.ttl * 3600e3 : 0 }); ok.push(ch.title || ch.id);
@@ -150,27 +158,41 @@ module.exports = function (X) {
   const findMention = async text => { const nt = norm(text); let best = null; for (const it of await index()) { const core = it.nt.trim(); if (!core.includes(" ") && core.length < 5) continue; const i = nt.indexOf(" " + core); if (i < 0) continue; const tail = nt.slice(i + 1 + core.length, i + 1 + core.length + 9); if (!/^[a-z]{0,6}( |$)/.test(tail)) continue; if (!best || core.length > best.core.length) best = { id: it.id, core }; } return best; };
   const COOL = new Map();
   async function groupMsg(m) {
-    const c = await cfg(), g = c.grps.find(x => x.id == m.chat.id); if (!g) return false; const text = m.text || m.caption || ""; if (text.length < 4 || text.length > 500 || text.startsWith("/") || (m.from && m.from.is_bot)) return false;
+    const c = await cfg(), g = c.grps.find(x => x.id == m.chat.id); if (!g || g.on === false) return false; const text = m.text || m.caption || ""; if (text.length < 4 || text.length > 500 || text.startsWith("/") || (m.from && m.from.is_bot)) return false;
     const hit = await findMention(text); if (!hit) return false; const now = Date.now(), k1 = m.chat.id, k2 = m.chat.id + ":" + hit.id, gap = +process.env.GROUP_COOL_MS || 15000, same = +process.env.GROUP_SAME_MS || 600000;
-    if (now - (COOL.get(k1) || 0) < gap || now - (COOL.get(k2) || 0) < same) return false; COOL.set(k1, now); COOL.set(k2, now);
-    const mg = await M.findOne({ _id: hit.id }); if (!mg || mg.age >= 18) return false; // 18+ mangalar ochiq guruhga chiqarilmaydi
-    const card = await cardOf(mg, c.gtmpl, c.gbtns); await sendCard(m.chat.id, mg, card, { reply_to_message_id: m.message_id, allow_sending_without_reply: true }).catch(e => console.error("guruh javobi:", e.message)); return true;
+    if (now - (COOL.get(k1) || 0) < gap || now - (COOL.get(k2) || 0) < same) return false;
+    const mg = await M.findOne({ _id: hit.id }); if (!mg || !allows(g, mg)) return false; COOL.set(k1, now); COOL.set(k2, now);
+    const card = await cardOf(mg, c.gtmpl, c.gbtns); await sendCard(m.chat.id, mg, card, { reply_to_message_id: m.message_id, allow_sending_without_reply: true, ...(mg.age >= 18 ? { has_spoiler: true } : {}) }).catch(e => console.error("guruh javobi:", e.message)); return true;
   }
 
   // ---------- admin: kanallar va uslub sozlamalari ----------
   const KS = new Map(), TTLS = [0, 1, 6, 24, 47], RM = ["yo'q", "shu manganing eskisi", "kanaldagi oldingi post"];
   const sample = async () => { const l = await M.find({ cover: { $ne: "" } }).toArray(); return l.filter(x => !(x.age >= 18)).pop() || l.pop() || { _id: 0, title: "Namuna manga", type: "Manhwa", chapters: [], cover: "" }; };
   async function main(id, mid) {
-    const c = await cfg(), rows = c.list.map((x, i) => [B(`${x.on ? "✅" : "⏸"} ${x.title || x.id}`.slice(0, 60), "k:c:" + i)]);
-    const txt = `📡 <b>Kanallar</b>\n\n${c.list.length ? "Har bir kanalning sozlamasi alohida." : "Hali kanal qo'shilmagan."}\nBotni kanalga <b>admin</b> qilib, «Xabar yuborish» huquqini bering.\n\n👥 Guruhlar: ${c.grps.length} ta · ⏱ Post kutish: ${c.delay} soniya`;
-    return show(id, mid, txt, [...rows, [B("➕ Kanal qo'shish", "k:add"), B("👥 Guruhlar", "k:g")], [B("✏️ Uslub", "k:style"), B("👁 Namuna", "k:prev:ch")], [B("⏱ Kutish vaqti", "k:delay"), B("⬅️ Menyu", "m:home")]]);
+    const c = await cfg();
+    const txt = `📡 <b>Post sozlamalari</b>\n\nKanal yoki guruhlar bo'limini tanlang.\n\n⏱ Post kutish: ${c.delay} soniya`;
+    return show(id, mid, txt, [[B(`📡 Kanallar (${c.list.length})`, "k:cl"), B(`👥 Guruhlar (${c.grps.length})`, "k:g")], [B("✏️ Uslub", "k:style"), B("👁 Namuna", "k:prev:ch")], [B("⏱ Kutish vaqti", "k:delay"), B("⬅️ Menyu", "m:home")]]);
+  }
+  const itemBtn = (x, d) => B(`${x.on === false ? "⏸" : "✅"} ${x.title || x.id}`.slice(0, 40), d);
+  async function chanList(id, mid) {
+    const c = await cfg();
+    return show(id, mid, `📡 <b>Kanallar</b>\n\n${c.list.length ? "Sozlash uchun kanalni tanlang." : "Hali kanal qo'shilmagan."}\nBotni kanalga <b>admin</b> qilib, «Xabar yuborish» huquqini bering.`, [...pairs(c.list.map((x, i) => itemBtn(x, "k:c:" + i))), [B("➕ Kanal qo'shish", "k:add")], [B("⬅️ Orqaga", "k:main")]]);
+  }
+  async function grpList(id, mid) {
+    const c = await cfg();
+    return show(id, mid, `👥 <b>Guruhlar</b>\n\n${c.grps.length ? "Sozlash uchun guruhni tanlang." : "Hali guruh yo'q."}\nQo'shish: botni guruhga admin qiling va guruhda <code>/guruh_yoq</code> yozing (faqat siz).`, [...pairs(c.grps.map((x, i) => itemBtn(x, "k:gc:" + i))), [B("⬅️ Orqaga", "k:main")]]);
+  }
+  async function grpScreen(id, mid, i) {
+    const c = await cfg(), x = c.grps[i]; if (!x) return grpList(id, mid);
+    return show(id, mid, `👥 <b>${esc(x.title || x.id)}</b>\n<code>${x.id}</code>\n\nBelgilangan (✅) turdagi asar nomi yozilsa, bot javob beradi. Javob chiqishi uchun asarning turi ham, «Oddiy» yoki «18+» ham yoniq bo'lishi kerak.`, [
+      [B(x.on === false ? "⏸ O'chirilgan" : "✅ Yoqilgan", `k:gt:${i}:on`)], ...filterRows(x, `k:gt:${i}`), [B("🧪 Sinov posti", `k:gtest:${i}`), B("🗑 Olib tashlash", `k:grm:${i}`)], [B("⬅️ Guruhlar", "k:g")]]);
   }
   async function show(id, mid, text, rows) { const body = { chat_id: id, text, parse_mode: "HTML", link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: rows } }; if (mid) { try { return await tg("editMessageText", { ...body, message_id: mid }); } catch (e) { if (/not modified/i.test(e.message)) return; } } return tg("sendMessage", body); }
   async function chanScreen(id, mid, i) {
-    const c = await cfg(), x = c.list[i]; if (!x) return main(id, mid);
-    return show(id, mid, `📡 <b>${esc(x.title || x.id)}</b>\n${x.user ? "@" + esc(x.user) : "<code>" + x.id + "</code>"}\n\n♻️ Eskisini o'chirish: <b>${RM[x.replace || 0]}</b>\n⏱ Avto o'chirish: <b>${x.ttl ? x.ttl + " soatdan keyin" : "yo'q"}</b> (Telegram faqat 48 soatgacha o'chirishga ruxsat beradi)\n🎓 Tarjimon boblari: <b>${x.trs ? "ha" : "yo'q"}</b>\n🔞 18+ mangalar: <b>${x.adult ? "ha" : "yo'q"}</b>`, [
+    const c = await cfg(), x = c.list[i]; if (!x) return chanList(id, mid);
+    return show(id, mid, `📡 <b>${esc(x.title || x.id)}</b>\n${x.user ? "@" + esc(x.user) : "<code>" + x.id + "</code>"}\n\n♻️ Eskisini o'chirish: <b>${RM[x.replace || 0]}</b>\n⏱ Avto o'chirish: <b>${x.ttl ? x.ttl + " soatdan keyin" : "yo'q"}</b> (Telegram faqat 48 soatgacha o'chirishga ruxsat beradi)\n🎓 Tarjimon boblari: <b>${x.trs ? "ha" : "yo'q"}</b>\n\nKanalga faqat belgilangan (✅) turlar boradi: asarning turi ham, «Oddiy» yoki «18+» ham yoniq bo'lishi kerak.`, [
       [B(x.on ? "✅ Yoqilgan" : "⏸ O'chirilgan", `k:t:${i}:on`)], [B("♻️ Eskisi: " + RM[x.replace || 0], `k:t:${i}:rp`)], [B("⏱ Avto o'chirish: " + (x.ttl ? x.ttl + " soat" : "yo'q"), `k:t:${i}:ttl`)],
-      [B((x.trs ? "✅" : "❌") + " Tarjimon boblari", `k:t:${i}:trs`), B((x.adult ? "✅" : "❌") + " 18+", `k:t:${i}:ad`)], [B("🧪 Sinov posti", `k:test:${i}`), B("🗑 Olib tashlash", `k:rm:${i}`)], [B("⬅️ Kanallar", "k:main")]]);
+      ...filterRows(x, `k:t:${i}`), [B((x.trs ? "✅" : "❌") + " Tarjimon boblari", `k:t:${i}:trs`)], [B("🧪 Sinov posti", `k:test:${i}`), B("🗑 Olib tashlash", `k:rm:${i}`)], [B("⬅️ Kanallar", "k:cl")]]);
   }
   async function addChannel(id, m, text) {
     const o = m.forward_origin && m.forward_origin.type == "channel" ? m.forward_origin.chat : m.forward_from_chat, ref = o ? o.id : (/^(-100\d+|@\w{4,})$/.test(text.trim()) ? text.trim() : null);
@@ -180,7 +202,7 @@ module.exports = function (X) {
     let cm; try { cm = await tg("getChatMember", { chat_id: chat.id, user_id: (await me()).id }); } catch (e) { return say(id, "Botni kanalga admin qilib qo'shing, keyin qayta urinib ko'ring."); }
     if (!(cm.status == "administrator" || cm.status == "creator") || cm.can_post_messages === false) return say(id, "Bot kanalda admin emas yoki «Xabar yuborish» huquqi yo'q. Huquq berib, qayta yuboring.");
     const c = await cfg(); if (c.list.some(x => x.id == chat.id)) return say(id, "Bu kanal allaqachon qo'shilgan.");
-    c.list.push({ id: chat.id, title: chat.title || "", user: chat.username || "", on: true, replace: 0, ttl: 0, trs: true, adult: false }); await save(); KS.delete(id);
+    c.list.push({ id: chat.id, title: chat.title || "", user: chat.username || "", on: true, replace: 0, ttl: 0, trs: true, ord: true, adult: true, manga: true, manhwa: true, manhua: true, novel: true }); await save(); KS.delete(id);
     await say(id, `✅ <b>${esc(chat.title)}</b> qo'shildi. Sozlamalarini o'zgartirish uchun «📡 Kanallar» ga kiring.`); return main(id);
   }
   const STYLE = { tmpl: ["Kanal posti", "tmpl"], gtmpl: ["Guruh javobi", "gtmpl"], rtmpl: ["O'qish posti (bot)", "rtmpl"], btns: ["Kanal tugmalari", "btns"], gbtns: ["Guruh tugmalari", "gbtns"], rbtns: ["O'qish tugmalari", "rbtns"], links: ["Havolalar", "links"] };
@@ -194,12 +216,17 @@ module.exports = function (X) {
     if (a == "main") { KS.delete(id); return main(id, mid); }
     if (a == "add") { KS.set(id, { k: "add" }); return say(id, "➕ Kanalga botni <b>admin</b> qiling, so'ng kanaldan biror xabarni shu yerga <b>uzating</b> (forward) yoki @username yuboring."); }
     if (a == "c") return chanScreen(id, mid, +b);
-    if (a == "t") { const x = c.list[+b]; if (!x) return; if (e == "on") x.on = !x.on; if (e == "rp") x.replace = ((x.replace || 0) + 1) % 3; if (e == "ttl") x.ttl = TTLS[(TTLS.indexOf(x.ttl || 0) + 1) % TTLS.length]; if (e == "trs") x.trs = !x.trs; if (e == "ad") x.adult = !x.adult; await save(); return chanScreen(id, mid, +b); }
+    if (a == "t") { const x = c.list[+b]; if (!x) return; if (e == "on") x.on = !x.on; if (e == "rp") x.replace = ((x.replace || 0) + 1) % 3; if (e == "ttl") x.ttl = TTLS[(TTLS.indexOf(x.ttl || 0) + 1) % TTLS.length]; if (e == "trs") x.trs = !x.trs; flip(x, e); await save(); return chanScreen(id, mid, +b); }
     if (a == "test") { const x = c.list[+b]; if (!x) return; try { const mg = await sample(), card = await cardOf(mg, c.tmpl, c.btns, { range: "1", event: "Sinov posti" }); await sendCard(x.id, mg, card); return say(id, "✅ Sinov posti yuborildi."); } catch (er) { return say(id, "⚠️ Yuborib bo'lmadi: " + esc(er.message)); } }
     if (a == "rm") return show(id, mid, "Kanalni ro'yxatdan olib tashlaysizmi? (Kanaldagi postlar o'chmaydi)", [[B("🗑 Ha", `k:rmok:${b}`), B("Yo'q", `k:c:${b}`)]]);
-    if (a == "rmok") { c.list.splice(+b, 1); await save(); return main(id, mid); }
-    if (a == "g") return show(id, mid, `👥 <b>Guruhlar</b>\n\nBot guruhda manga nomini ko'rsa, post bilan javob beradi. Yoqish uchun botni guruhga admin qiling va guruhda <code>/guruh_yoq</code> yozing (faqat siz).\n\n${c.grps.map(x => "• " + esc(x.title || x.id)).join("\n") || "Hali guruh yo'q."}`, [...c.grps.map((x, i) => [B("🗑 " + (x.title || x.id).toString().slice(0, 40), "k:gr:" + i)]), [B("⬅️ Orqaga", "k:main")]]);
-    if (a == "gr") { c.grps.splice(+b, 1); await save(); return onCb(id, mid, "k:g"); }
+    if (a == "rmok") { c.list.splice(+b, 1); await save(); return chanList(id, mid); }
+    if (a == "cl") { KS.delete(id); return chanList(id, mid); }
+    if (a == "g") return grpList(id, mid);
+    if (a == "gc") return grpScreen(id, mid, +b);
+    if (a == "gt") { const x = c.grps[+b]; if (!x) return grpList(id, mid); if (e == "on") x.on = x.on === false; flip(x, e); await save(); return grpScreen(id, mid, +b); }
+    if (a == "gtest") { const x = c.grps[+b]; if (!x) return; try { const mg = await sample(), card = await cardOf(mg, c.gtmpl, c.gbtns); await sendCard(x.id, mg, card); return say(id, "✅ Sinov posti yuborildi."); } catch (er) { return say(id, "⚠️ Yuborib bo'lmadi: " + esc(er.message)); } }
+    if (a == "grm") return show(id, mid, "Guruhni ro'yxatdan olib tashlaysizmi?", [[B("🗑 Ha", `k:grmok:${b}`), B("Yo'q", `k:gc:${b}`)]]);
+    if (a == "grmok") { c.grps.splice(+b, 1); await save(); return grpList(id, mid); }
     if (a == "style") return show(id, mid, "✏️ <b>Post uslubi</b>\nQaysi birini tahrirlaysiz?", [[B("📣 Kanal posti", "k:e:tmpl"), B("🔘 Kanal tugmalari", "k:e:btns")], [B("👥 Guruh javobi", "k:e:gtmpl"), B("🔘 Guruh tugmalari", "k:e:gbtns")], [B("📖 O'qish posti", "k:e:rtmpl"), B("🔘 O'qish tugmalari", "k:e:rbtns")], [B("🔗 Havolalar", "k:e:links"), B("♻️ Standart", "k:def")], [B("⬅️ Orqaga", "k:main")]]);
     if (a == "def") { Object.assign(c, { tmpl: T_CH, gtmpl: T_GR, rtmpl: T_RD, btns: BT_CH, gbtns: BT_CH, rbtns: BT_RD }); await save(); return say(id, "♻️ Uslub standart holatga qaytdi."); }
     if (a == "e") { const cur = b == "links" ? Object.entries(c.links).map(([k, v]) => `${k} | ${v}`).join("\n") : c[b]; KS.set(id, { k: b }); return say(id, `✏️ <b>${STYLE[b][0]}</b>\nHozirgi:\n<pre>${esc(cur)}</pre>\n${/btns$/.test(b) ? "Format: <code>Matn | https://havola</code>, bir qatorda bir nechta tugma uchun <code>||</code>. {web} {app} {bot} {download} ishlatish mumkin." : b == "links" ? "Format: <code>kalit | qiymat</code> (reader, site, dl, channel, mini)" : HELP}\n\nYangi variantni yuboring. Bekor: /cancel`); }
@@ -213,7 +240,7 @@ module.exports = function (X) {
     const m = u.message; if (!m || !m.from) return false; const text = (m.text || "").trim();
     if (m.chat.type == "group" || m.chat.type == "supergroup") {
       const gc = /^\/guruh_(yoq|ochir)(@\w+)?$/i.exec(text);
-      if (gc) { if (!ADMINS.has(String(m.from.id))) return true; const c = await cfg(), i = c.grps.findIndex(x => x.id == m.chat.id); if (gc[1].toLowerCase() == "yoq") { if (i < 0) c.grps.push({ id: m.chat.id, title: m.chat.title || "" }); } else if (i >= 0) c.grps.splice(i, 1); await save(); await tg("sendMessage", { chat_id: m.chat.id, text: gc[1].toLowerCase() == "yoq" ? "✅ Bot bu guruhda manga nomlariga javob beradi." : "⏸ Bot bu guruhda javob bermaydi." }).catch(() => {}); return true; }
+      if (gc) { if (!ADMINS.has(String(m.from.id))) return true; const c = await cfg(), i = c.grps.findIndex(x => x.id == m.chat.id); if (gc[1].toLowerCase() == "yoq") { if (i < 0) c.grps.push({ id: m.chat.id, title: m.chat.title || "", on: true, ord: true, adult: true, manga: true, manhwa: true, manhua: true, novel: true }); } else if (i >= 0) c.grps.splice(i, 1); await save(); await tg("sendMessage", { chat_id: m.chat.id, text: gc[1].toLowerCase() == "yoq" ? "✅ Bot bu guruhda manga nomlariga javob beradi." : "⏸ Bot bu guruhda javob bermaydi." }).catch(() => {}); return true; }
       return groupMsg(m).catch(e => (console.error("groupMsg:", e.message), false));
     }
     if (m.chat.type != "private" || !ADMINS.has(String(m.from.id))) return false; const id = m.chat.id;
