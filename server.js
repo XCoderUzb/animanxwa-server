@@ -63,6 +63,7 @@ const list = (a, n) => (Array.isArray(a) ? a : []).slice(0, 30).map(x => str(x, 
 const clean = b => ({ title: str(b.title, 120), desc: str(b.desc, 4000), author: str(b.author, 120), studio: str(b.studio, 120), year: num(b.year),
   type: ["Manga", "Manhwa", "Manhua", "Novella"].includes(b.type) ? b.type : "Manga", status: b.status == "Tugallangan" ? "Tugallangan" : "Ongoing",
   pay: b.pay == "Obuna" ? "Obuna" : "Bepul", vols: num(b.vols), seasons: num(b.seasons), genres: list(b.genres, 40), tags: list(b.tags, 40), cover: str(b.cover, 300000),
+  ...(b.covers === undefined ? {} : { covers: (Array.isArray(b.covers) ? b.covers : []).map(c => ({ u: str(c && c.u, 500), n: Math.max(0, num(c && c.n)) })).filter(c => /^https:\/\//i.test(c.u)).slice(0, 20) }), // qo'shimcha muqovalar (jildlar)
   ...(b.age === undefined ? {} : { age: [0, 6, 12, 13, 16, 18].includes(+b.age) ? +b.age : 0 }),
   ...(b.off === undefined ? {} : { off: !!b.off }), ...(b.trName === undefined ? {} : { trName: str(b.trName, 100), trUrl: /^https?:\/\//i.test(str(b.trUrl, 300)) ? str(b.trUrl, 300) : "" }), ...(b.titleJa === undefined ? {} : { titleJa: str(b.titleJa, 150) }), ...(b.titleJaEn === undefined ? {} : { titleJaEn: str(b.titleJaEn, 150) }), ...(b.titleEn === undefined ? {} : { titleEn: str(b.titleEn, 150) }), ...(b.titleRu === undefined ? {} : { titleRu: str(b.titleRu, 150) }) }); // yosh chegarasi (eski ilovalar yubormasa, o'zgarmaydi)
 const nextId = async () => (await C.findOneAndUpdate({ _id: "mid" }, { $inc: { n: 1 } }, { upsert: true, returnDocument: "after" })).n;
@@ -437,8 +438,8 @@ app.post("/api/complaint", wrap(async (q, r) => {
 app.get("/api/genres", wrap(async (q, r) => { const d = await C.findOne({ _id: "genres" }), v = viewer(q); r.set("Cache-Control", "private, no-cache").json({ list: ((d && d.list) || []).filter(x => !(x.a >= 18) || v >= 18).map(x => x.g) }); }));
 app.put("/api/admin/manga/:id", admTr(1), ownTr, wrap(async (q, r) => { const c = clean(q.body || {}); if (q.tr) delete c.off; await M.updateOne({ _id: +q.params.id }, { $set: c }); await learnGenres(c.genres, c.age === undefined ? (await M.findOne({ _id: +q.params.id }, { projection: { age: 1 } }) || {}).age : c.age); r.json({ ok: 1 }); }));
 app.delete("/api/admin/manga/:id", admTr(1), ownTr, wrap(async (q, r) => {
-  const id = +q.params.id, mg = await M.findOne({ _id: id }, { projection: { cover: 1 } }), pgs = await P.find({ mid: id }).toArray(), rls = await RL.find({ mid: id }).toArray();
-  await mediaDel([].concat(...pgs.map(x => x.pages || []), mg && mg.cover ? [mg.cover] : [], rls.map(x => x.src)));
+  const id = +q.params.id, mg = await M.findOne({ _id: id }, { projection: { cover: 1, covers: 1 } }), pgs = await P.find({ mid: id }).toArray(), rls = await RL.find({ mid: id }).toArray();
+  await mediaDel([].concat(...pgs.map(x => x.pages || []), mg && mg.cover ? [mg.cover] : [], (mg && mg.covers) || [], rls.map(x => x.src)));
   await M.deleteOne({ _id: id }); await P.deleteMany({ mid: id }); await N.deleteMany({ mid: id }); await RL.deleteMany({ mid: id }); await CM.deleteMany({ $or: [{ m: id }, { r: { $in: rls.map(x => x._id) } }] }); r.json({ ok: 1 });
 }));
 app.post("/api/admin/manga/:id/chapter", admTr(1), ownTr, wrap(async (q, r) => {
