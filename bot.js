@@ -609,7 +609,13 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     catch (e) { await say(id, "❌ " + esc(e.message)); }
     return true;
   }
+  const rawBase = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN;
+  const base = rawBase && (/^https?:\/\//i.test(rawBase) ? rawBase : "https://" + rawBase).replace(/\/+$/, "");
+  const inline = require("./inline")({ app, tg, M, db, sharp, base, kanal }); // @bot nom — inline qidiruv
   async function handle(u) {
+    if (u.inline_query) return inline.handle(u).catch(e => console.error("inline:", e.message));
+    // shu botning inline posti chatga tushsa, unga qayta javob berilmaydi
+    if (u.message && u.message.via_bot && String(u.message.via_bot.id) === TOKEN.split(":")[0]) return;
     if (await agent.handle(u).catch(e => (console.error("agent:", e), false))) return;
     if (await yuklab.handle(u).catch(e => (console.error("yuklab:", e), false))) return;
     if (await post.handle(u).catch(e => (console.error("post:", e), false))) return;
@@ -674,9 +680,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     r.sendStatus(200);
     handle(q.body || {}).catch(e => console.error("bot:", e));
   });
-  const rawBase = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN;
-  const base = rawBase && (/^https?:\/\//i.test(rawBase) ? rawBase : "https://" + rawBase).replace(/\/+$/, "");
-  const hook = () => tg("setWebhook", { url: base + "/tg/" + SECRET, secret_token: SECRET, allowed_updates: ["message", "callback_query"] });
+  const hook = () => tg("setWebhook", { url: base + "/tg/" + SECRET, secret_token: SECRET, allowed_updates: ["message", "callback_query", "inline_query"] });
   const pcOnline = async () => { const p = await C.findOne({ _id: "pc" }); return !!p && Date.now() - p.at < 90000; };
   if (LOCAL) {
     // Kompyuter rejimi: webhook o'chiriladi, xabarlar getUpdates orqali olinadi. Server "pc" belgisiga qarab kutib turadi.
@@ -688,7 +692,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       for (;;) {
         try {
           if (!started) { await tg("deleteWebhook"); started = true; tell("💻 Kompyuteringiz online"); console.log("Kompyuter rejimi ishga tushdi"); }
-          for (const u of await tg("getUpdates", { offset, timeout: 30, allowed_updates: ["message", "callback_query"] })) { offset = u.update_id + 1; handle(u).catch(e => console.error("bot:", e)); }
+          for (const u of await tg("getUpdates", { offset, timeout: 30, allowed_updates: ["message", "callback_query", "inline_query"] })) { offset = u.update_id + 1; handle(u).catch(e => console.error("bot:", e)); }
         } catch (e) {
           console.error("getUpdates:", e.message); if (/webhook/i.test(e.message)) started = false; // server webhookni qaytarib olgan bo'lsa
           await new Promise(r => setTimeout(r, 5000));
