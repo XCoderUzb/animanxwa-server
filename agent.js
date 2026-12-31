@@ -107,6 +107,7 @@ module.exports = ({ app, tg, say, esc, ADMINS, C, TOKEN, base, API_ID, API_HASH 
     if (bot !== s.bot || b.restart) v.started = false;
     await set(v); return get();
   }));
+  return { handle };
 };
 const PAGE = `<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Agent sozlamalari</title><script src="https://telegram.org/js/telegram-web-app.js"></script><style>
