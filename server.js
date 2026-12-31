@@ -587,7 +587,7 @@ const notifyChapter = (mg, ch) => { if (mg && mg.off) return;
   if (chapterHook) try { chapterHook(mg, ch); } catch (e) { console.error("chapterHook:", e.message); }
   else db0.collection("chq").insertOne({ mid: mg._id, ch, at: Date.now() }).catch(e => console.error("navbat:", e.message)); // bot boshqa serverda: kanal posti navbatga
   N.insertOne({ at: Date.now(), kind: "chap", to: "saved", mid: mg._id, title: mg.title, type: mg.type, num: ch.num }).catch(e => console.error("notif:", e.message));
-  pushSaved(mg._id, { title: mg.title, body: `${mg.type}ni yangi bobi chiqdi · ${ch.num}-bob chiqdi ✓`, image: /^https?:/.test(mg.cover || "") ? mg.cover : "", url: `animanxwa://${mg.type.toLowerCase()}/${slug(mg.title) || mg._id}/${ch.num}` }).catch(e => console.error("push:", e.message));
+  pushSaved(mg._id, { title: mg.title, body: `${mg.type}ni yangi bobi chiqdi · ${ch.nums && ch.nums.length > 1 ? ch.nums[0] + "-" + ch.num : ch.num}-bob chiqdi ✓`, image: /^https?:/.test(mg.cover || "") ? mg.cover : "", url: `animanxwa://${mg.type.toLowerCase()}/${slug(mg.title) || mg._id}/${ch.num}` }).catch(e => console.error("push:", e.message));
 };
 app.post("/api/dev", wrap(async (q, r) => {
   const b = q.body || {}, id = str(b.uid, 40); if (!/^\d{10,40}$/.test(id)) return r.status(400).json({ error: "uid" });

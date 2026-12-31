@@ -99,7 +99,7 @@ module.exports = function (X) {
   const PEND = new Map();
   function onChapter(mg, ch) { // server har bir yangi bobdan keyin chaqiradi (bot orqali ham, panel orqali ham)
     if (!mg || !ch || mg._id == null) return; let p = PEND.get(mg._id); if (!p) { p = { nums: new Set(), t0: Date.now(), timer: null }; PEND.set(mg._id, p); }
-    p.nums.add(ch.num); clearTimeout(p.timer);
+    (ch.nums || [ch.num]).forEach(n => p.nums.add(n)); clearTimeout(p.timer);
     C.updateOne({ _id: "cp:" + mg._id }, { $set: { nums: [...p.nums], at: Date.now() } }, { upsert: true }).catch(() => {});
     cfg().then(c => { const wait = Date.now() - p.t0 > 10 * 60000 ? 0 : Math.max(0, (+c.delay || 0)) * (+process.env.POST_DELAY_SCALE || 1000); p.timer = setTimeout(() => flush(mg._id).catch(e => console.error("kanal post:", e.message)), wait); });
   }

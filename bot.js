@@ -3,6 +3,7 @@ const fs = require("fs"), os = require("os"), path = require("path"), crypto = r
 const { Readable } = require("stream"), { pipeline } = require("stream/promises");
 sharp.cache(false); sharp.concurrency(Math.max(1, +process.env.SHARP_THREADS || 1));
 
+const { plan } = require("./raqam");
 module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const TOKEN = process.env.BOT_TOKEN;
   if (!TOKEN) return console.log("BOT_TOKEN yo'q: Telegram bot o'chirilgan");
@@ -34,12 +35,13 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
 
   const fresh = () => ({ step: "link", files: [], errs: [], q: Promise.resolve(), pending: 0, busy: false, dir: null, mg: null, num: null, t: null });
   const sess = id => { let s = SS.get(id); if (!s) SS.set(id, s = fresh()); return s; };
-  const wipe = s => { clearTimeout(s.t); if (s.dir) fs.rm(s.dir, { recursive: true, force: true }, () => {}); };
+  const announce = s => { const a = s.saved; if (!a || !a.length || !notifyChapter) return; s.saved = []; a.sort((x, y) => x - y); notifyChapter(s.mg, { num: a[a.length - 1], nums: a }); };
+  const wipe = s => { announce(s); clearTimeout(s.t); if (s.dir) fs.rm(s.dir, { recursive: true, force: true }, () => {}); };
   const reset = id => { const s = SS.get(id); if (s) wipe(s); SS.delete(id); C.deleteOne({ _id: "sess:" + id }).catch(() => {}); };
   // ---- server qayta ishga tushsa (deploy, xotira to'lishi) yarim qolgan ish bazadan tiklanadi ----
   const persist = (id, s) => {
     if (!s || s.step != "files" || !s.mg) return;
-    C.updateOne({ _id: "sess:" + id }, { $set: { mgId: s.mg._id, by: s.by || null, num: s.num, to: s.to || 0, multi: !!s.multi, vip: !!s.vip, step: "files", wantSave: !!s.wantSave, at: Date.now(), files: s.files.map(f => ({ mid: f.mid, fid: f.fid, did: f.did, name: f.name, kind: f.kind, size: f.size, big: f.big, n: f.n, done: !!f.done })) } }, { upsert: true }).catch(e => console.error("persist:", e.message));
+    C.updateOne({ _id: "sess:" + id }, { $set: { mgId: s.mg._id, by: s.by || null, num: s.num, to: s.to || 0, multi: !!s.multi, vip: !!s.vip, step: "files", wantSave: !!s.wantSave, saved: s.saved || [], at: Date.now(), files: s.files.map(f => ({ mid: f.mid, fid: f.fid, did: f.did, name: f.name, kind: f.kind, size: f.size, big: f.big, n: f.n, done: !!f.done })) } }, { upsert: true }).catch(e => console.error("persist:", e.message));
   };
 
   // ---- jarayon haqida xabar berish, xatolarni ko'rsatish ----
@@ -234,7 +236,15 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (s.wantSave) { s.wantSave = false; return save(id, s); } // server qayta ishga tushganda saqlash buyrug'i bergan bo'lsa, o'zi davom ettiradi
     const ok = s.files.filter(f => f.out), n = ok.reduce((a, f) => a + f.out.length, 0), mb = (ok.reduce((a, f) => a + f.out.reduce((b, x) => b + x.size, 0), 0) / 1048576).toFixed(1);
     const errs = s.errs.splice(0), head = (ok.length ? (s.multi ? `Tayyor ✓ ${ok.length} fayl = ${ok.length} bob (${s.num}-bobdan) · ${n} bo'lak (${mb} MB)` : `Tayyor ✓ ${ok.length} fayl → ${n} bo'lak (${mb} MB)`) : "Tayyor fayl yo'q") + (s.multi && s.failed ? "\n⚠️ Xatoli fayl bor: raqamlar siljimasligi uchun /cancel qilib qaytadan boshlang." : "");
-    say(id, head + (errs.length ? `\n⚠️ Xato: ${errs.map(esc).join("; ")}` : "") + (ok.length ? "\nYana fayl yuborishingiz yoki saqlashingiz mumkin." : "\nFaylni qayta yuboring yoki Google Drive havolasini tashlang."), ok.length ? SAVEKB : [[{ text: "Bekor ✕", callback_data: "cancel" }]]);
+    let list = "", byName = false;
+    if (s.multi && ok.length) {
+      const pl = plan(ok, s.num); byName = pl.byName;
+      list = (pl.byName ? "\n\n🔢 Raqamlar fayl nomidan olindi:" : "\n\n⚠️ Fayl nomlaridan raqam aniqlanmadi, yuborilgan tartibda qo'yildi. Tekshiring:") +
+        pl.list.slice(0, 80).map(p => `\n<b>${p.n}</b> ← ${esc(String(p.f.name).slice(0, 28))}`).join("") +
+        (pl.list.length > 80 ? `\n… yana ${pl.list.length - 80} ta` : "") +
+        (pl.gaps.length ? `\n⚠️ Yetishmayapti: ${pl.gaps.slice(0, 30).join(", ")}` : "");
+    }
+    say(id, (byName ? head.split("\n⚠️ Xatoli")[0] : head) + list + (errs.length ? `\n⚠️ Xato: ${errs.map(esc).join("; ")}` : "") + (ok.length ? "\nYana fayl yuborishingiz yoki saqlashingiz mumkin." : "\nFaylni qayta yuboring yoki Google Drive havolasini tashlang."), ok.length ? SAVEKB : [[{ text: "Bekor ✕", callback_data: "cancel" }]]);
   }
 
   // ---- Cloudinary ga yuklash va bazaga yozish ----
@@ -253,28 +263,29 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   async function saveMulti(id, s) { // har bir fayl = alohida bob (num, num+1, ...)
     const files = s.files.filter(f => f.out && f.out.length).sort((a, b) => a.mid - b.mid);
     if (!files.length) return say(id, "Saqlash uchun tayyor fayl yo'q. Fayl yuboring.");
-    if (s.failed) return say(id, "⚠️ Xatoli fayl bor: raqamlar siljib ketmasligi uchun /cancel bilan bekor qilib, havolani qayta yuboring.");
-    files.forEach((f, i) => { if (f.n == null) f.n = s.num + i; });
-    const todo = files.filter(f => !f.done), done = [];
+    const pl = plan(files, s.num); // raqam fayl nomidan; nomida raqam bo'lmasa yuborilgan tartibda
+    if (s.failed && !pl.byName) return say(id, "⚠️ Xatoli fayl bor: raqamlar siljib ketmasligi uchun /cancel bilan bekor qilib, havolani qayta yuboring.");
+    const todo = pl.list.filter(p => !p.f.done), done = [];
     s.busy = true; s.wantSave = true; persist(id, s);
     try {
       const cur = await M.findOne({ _id: s.mg._id }); if (!cur) throw Error("Manga topilmadi");
-      const have = new Set((cur.chapters || []).map(c => c.num)); todo.forEach(f => { if (have.has(f.n)) throw Error(`${f.n}-bob allaqachon mavjud`); });
+      const have = new Set((cur.chapters || []).map(c => c.num)); todo.forEach(p => { if (have.has(p.n)) throw Error(`${p.n}-bob allaqachon mavjud`); });
       const bases = await bz(); if (!store && !bases.length) throw Error("Baza yo'q: R2 ni ulang yoki Admin paneli > Baza ga Cloudinary qo'shing");
-      for (const f of todo) {
-        const n = f.n, all = f.out, note = await say(id, `📤 ${n}-bob yuklanmoqda: 0/${all.length}`), urls = []; let k = 0, dn = 0, fail = null, last = 0;
+      pl.list.forEach(p => { p.f.n = p.n; }); persist(id, s);
+      for (const { f, n } of todo) {
+        const all = f.out, note = await say(id, `📤 ${n}-bob yuklanmoqda: 0/${all.length}`), urls = []; let k = 0, dn = 0, fail = null, last = 0;
         const worker = async () => { while (k < all.length && !fail) { const j = k++; try { const buf = fs.readFileSync(all[j].p); let u, er; for (let t = 0; t < 3 && !u; t++) { try { u = await up(buf, bases); } catch (e) { er = e; } } if (!u) throw er; urls[j] = u; dn++; if (note && Date.now() - last > 3000) { last = Date.now(); edit(id, note.message_id, `📤 ${n}-bob yuklanmoqda: ${dn}/${all.length}`); } } catch (e) { fail = e; } } };
         await Promise.all(Array.from({ length: UP_PAR }, worker)); if (fail) throw fail;
         const cid = Date.now();
         await P.insertOne({ _id: cid, mid: s.mg._id, pages: all.map((x, j) => ({ u: urls[j], w: x.w, h: x.h })) });
         await M.updateOne({ _id: s.mg._id }, { $push: { chapters: { id: cid, num: n, vol: 0, season: 0, title: "", vip: s.vip ? 1 : 0, at: cid } } });
-        if (notifyChapter) notifyChapter(s.mg, { num: n });
+        (s.saved = s.saved || []).push(n);
         f.done = true; persist(id, s); done.push(n); if (note) edit(id, note.message_id, `✓ ${n}-bob yuklandi (${all.length} bo'lak)`);
       }
       const link = (SITE ? SITE + "/" : "animanxwa://") + `${s.mg.type.toLowerCase()}/${slug(s.mg.title) || s.mg._id}/${done[0]}`;
       await say(id, `${esc(s.mg.title)} ga\n<b>${done.length} ta bob yuklandi ✓</b> (${done[0]}–${done[done.length - 1]})\nHavola: ${link}`);
       if (s.by) modNotice(s, `📤 <b>${esc((await accOf(s.by.slice(2)) || {}).name || s.by)}</b> (${s.by}): «${esc(s.mg.title)}» ga ${done.length} ta bob (${done[0]}–${done[done.length - 1]}) yukladi`);
-      reset(id);
+      announce(s); reset(id);
     } catch (e) { s.busy = false; s.wantSave = false; persist(id, s); say(id, "Xato: " + esc(e.message) + (done.length ? `\nShu safar yuklangan boblar: ${done.join(", ")}. Qolganlarini «Saqlash ✓» bilan davom ettiring.` : "\nQayta urinish uchun «Saqlash ✓» ni bosing."), SAVEKB); }
   }
   async function save(id, s) {
@@ -557,7 +568,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
         if (SS.has(id)) continue;
         const mg = await M.findOne({ _id: d.mgId }), todo = (d.files || []).filter(f => !f.done);
         if (!mg || (!todo.length && !d.wantSave)) { await C.deleteOne({ _id: d._id }); continue; }
-        const s = Object.assign(fresh(), { mg, by: d.by || null, step: "files", num: d.num, to: d.to || 0, multi: d.multi, vip: d.vip, wantSave: d.wantSave && todo.length > 0 });
+        const s = Object.assign(fresh(), { mg, by: d.by || null, step: "files", num: d.num, to: d.to || 0, multi: d.multi, vip: d.vip, wantSave: d.wantSave && todo.length > 0, saved: d.saved || [] });
         SS.set(id, s); say(id, `♻️ Server yangilandi. «${esc(mg.title)}»: ${todo.length} ta fayl avtomatik qayta tayyorlanmoqda${d.wantSave ? ", tayyor bo'lgach o'zi saqlaydi" : ""}.`);
         for (const f of todo) enqueue(id, s, { ...f, out: null, resumed: true });
       } catch (e) { console.error("restore:", e.message); }
