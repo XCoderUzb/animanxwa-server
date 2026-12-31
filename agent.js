@@ -3,7 +3,7 @@
 const crypto = require("crypto");
 module.exports = ({ app, tg, say, esc, ADMINS, C, TOKEN, base, API_ID, API_HASH }) => {
   const ID = "agent", SESSION = process.env.TG_SESSION || "", MIN = 5, MAX = 3600;
-  const get = async () => ({ on: false, interval: 30, channel: "", bot: "", last: 0, sent: 0, err: "", ...(await C.findOne({ _id: ID })) });
+  const get = async () => ({ on: false, interval: 30, channel: "", bot: "", from: 1, to: 0, ids: null, pos: 0, ver: 0, err: "", ...(await C.findOne({ _id: ID })) });
   const set = v => C.updateOne({ _id: ID }, { $set: v }, { upsert: true });
 
   const parseChannel = s => {
@@ -26,41 +26,59 @@ module.exports = ({ app, tg, say, esc, ADMINS, C, TOKEN, base, API_ID, API_HASH 
     return c;
   })().catch(e => { client = null; throw e; }));
 
+  const tell = t => ADMINS.forEach(a => say(a, t));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // faqat shu sozlama (ver) o'zgarmagan bo'lsa yozadi
+  const keep = (s, v) => C.updateOne({ _id: ID, ver: s.ver }, { $set: v });
+
+  async function scan(c, ch, s) { // oraliqdagi mavjud postlarni 100 tadan so'raydi
+    const ids = [], groups = new Set();
+    for (let a = s.from; a <= s.to; a += 100) {
+      const now = await get(); if (!now.on || now.ver !== s.ver) return;
+      const want = Array.from({ length: Math.min(100, s.to - a + 1) }, (_, i) => a + i);
+      for (const m of await c.getMessages(ch.id, { ids: want })) {
+        if (!m || m.className === "MessageEmpty" || m.action) continue; // yo'q yoki xizmat xabari
+        const g = m.groupedId ? String(m.groupedId) : "";
+        if (g && groups.has(g)) continue; if (g) groups.add(g); // albom = bitta post
+        ids.push(m.id);
+      }
+      await sleep(1000);
+    }
+    await keep(s, { ids, pos: 0, err: "" });
+    tell(`🔎 Skaner tugadi: ${s.from}–${s.to} oralig'ida ${ids.length} ta post topildi.`);
+  }
+
   async function tick() {
     if (busy || !SESSION || !API_ID) return; busy = true;
+    let s;
     try {
-      const s = await get(), now = Date.now();
+      s = await get(); const now = Date.now();
       if (!s.on || now < (s.nextAt || 0)) return;
       // navbatni band qilish: ikki nusxa bir vaqtda yubormasin
-      const lock = await C.updateOne({ _id: ID, on: true, nextAt: s.nextAt || null }, { $set: { nextAt: now + s.interval * 1000 } });
+      const lock = await C.updateOne({ _id: ID, on: true, nextAt: s.nextAt ?? null }, { $set: { nextAt: now + s.interval * 1000 } });
       if (!lock.modifiedCount) return;
-      const ch = parseChannel(s.channel), bot = parseBot(s.bot); if (!ch || !bot) return;
+      const ch = parseChannel(s.channel), bot = parseBot(s.bot); if (!ch || !bot || !s.to) return;
       const c = await connect();
-      if (bot.start && !s.started) { await c.sendMessage(bot.name, { message: "/start " + bot.start }); return await set({ started: true }); }
-      const list = await c.getMessages(ch.id, { offsetId: s.last, reverse: true, limit: 30 });
-      let last = s.last, next = null;
-      for (const m of list) { // xizmat xabarlari va albomning qolgan rasmlari o'tkazib yuboriladi
-        const g = m.groupedId ? String(m.groupedId) : "";
-        if (m.action || (g && g === s.group)) { last = m.id; continue; }
-        next = m; break;
-      }
-      if (!next) return await set({ last, err: "" }); // yangi post kutilmoqda
-      await c.sendMessage(bot.name, { message: ch.link(next.id), linkPreview: false });
-      await set({ last: next.id, group: next.groupedId ? String(next.groupedId) : "", sent: s.sent + 1, err: "" });
+      if (!s.ids) return await scan(c, ch, s);
+      if (s.pos >= s.ids.length) { await keep(s, { on: false }); return tell(`✅ Agent tugatdi: ${s.pos} ta havola yuborildi.`); }
+      if (bot.start && !s.started) { await c.sendMessage(bot.name, { message: "/start " + bot.start }); return await keep(s, { started: true }); }
+      await c.sendMessage(bot.name, { message: ch.link(s.ids[s.pos]), linkPreview: false });
+      await keep(s, { pos: s.pos + 1, err: "" });
     } catch (e) {
-      const wait = e.seconds || 60;
+      const wait = e.seconds || 60, err = e.seconds ? `Telegram ${wait} soniya kutishni so'radi` : e.message;
       console.error("agent:", e.message);
-      await set({ err: e.seconds ? `Telegram ${wait} soniya kutishni so'radi` : e.message, nextAt: Date.now() + (wait + 5) * 1000 });
+      if (s && err !== s.err) tell("⚠️ Agent: " + esc(err));
+      await set({ err, nextAt: Date.now() + (wait + 5) * 1000 });
     } finally { busy = false; }
   }
   setTimeout(() => setInterval(() => tick().catch(e => console.error("agent:", e.message)), 1000), 25000);
 
   // ---- bot buyruqlari ----
   const view = s => ({
-    text: `🤖 Agent faoliyati: <b>${s.on ? "Online 🟢" : "O'chirilgan 🔴"}</b>\nYuborildi: ${s.sent}${s.err ? "\n⚠️ " + esc(s.err) : ""}`,
+    text: `🤖 Agent faoliyati: <b>${s.on ? "Online 🟢" : "O'chirilgan 🔴"}</b>\n${!s.to ? "Oraliq kiritilmagan" : !s.ids ? `Skaner: ${s.from}–${s.to} ${s.on ? "tekshirilmoqda..." : "(yoqilganda boshlanadi)"}` : `Yuborildi: ${s.pos} / ${s.ids.length}`}${s.err ? "\n⚠️ " + esc(s.err) : ""}`,
     reply_markup: { inline_keyboard: [[{ text: s.on ? "O'chirish" : "Yoqish", callback_data: s.on ? "agent:off" : "agent:on" }]] }
   });
-  const problem = s => !SESSION || !API_ID ? "Serverda TG_API_ID, TG_API_HASH va TG_SESSION kerak." : !parseChannel(s.channel) || !parseBot(s.bot) ? "Avval /agent_settings da kanal va botni kiriting." : "";
+  const problem = s => !SESSION || !API_ID ? "Serverda TG_API_ID, TG_API_HASH va TG_SESSION kerak." : !parseChannel(s.channel) || !parseBot(s.bot) || !s.to ? "Avval /agent_settings da kanal, bot va oraliqni kiriting." : "";
 
   async function handle(u) {
     const q = u.callback_query, m = q ? q.message : u.message, from = q ? q.from : m && m.from;
@@ -73,7 +91,7 @@ module.exports = ({ app, tg, say, esc, ADMINS, C, TOKEN, base, API_ID, API_HASH 
       const on = t === "agent:on", why = on ? problem(await get()) : "";
       await tg("answerCallbackQuery", { callback_query_id: q.id, text: why, show_alert: !!why }).catch(() => {});
       if (why) return true;
-      await set({ on, nextAt: 0, err: "" });
+      await set({ on, nextAt: 0, err: "", ver: (await get()).ver });
       await tg("editMessageText", { chat_id, message_id: m.message_id, parse_mode: "HTML", ...view(await get()) }).catch(() => {});
     } else if (/_settings/i.test(t)) {
       if (!base) await say(chat_id, "Mini App uchun serverda PUBLIC_URL (https) kerak.");
@@ -95,17 +113,20 @@ module.exports = ({ app, tg, say, esc, ADMINS, C, TOKEN, base, API_ID, API_HASH 
     catch (e) { r.status(400).json({ error: e.message }); }
   };
   app.get("/agent", (q, r) => r.type("html").send(PAGE));
-  app.get("/api/agent", api(get));
+  const pub = async () => ({ ...(await get()), ids: undefined });
+  app.get("/api/agent", api(pub));
   app.post("/api/agent", api(async b => {
     const s = await get(), channel = String(b.channel || "").trim(), bot = String(b.bot || "").trim(), interval = Math.round(+b.interval);
     if (!parseChannel(channel)) throw Error("Kanal havolasi noto'g'ri. Masalan: https://t.me/kanal_nomi");
     if (!parseBot(bot)) throw Error("Bot havolasi noto'g'ri. Masalan: https://t.me/nomi_bot");
     if (!(interval >= MIN && interval <= MAX)) throw Error(`Vaqt ${MIN} soniyadan 60 daqiqagacha bo'lsin.`);
-    const v = { channel, bot, interval, err: "", nextAt: 0 };
-    const newCh = parseChannel(channel).id !== (parseChannel(s.channel) || {}).id;
-    if (newCh || b.restart) Object.assign(v, { last: 0, group: "", sent: 0 });
+    const from = Math.round(+b.from), to = Math.round(+b.to);
+    if (!(from >= 1 && to >= from && to - from < 10000)) throw Error("Boshlash va to'xtash raqamini to'g'ri kiriting (ko'pi bilan 10000 ta post).");
+    const v = { channel, bot, interval, from, to, err: "", nextAt: 0 };
+    const rescan = b.restart || from !== s.from || to !== s.to || parseChannel(channel).id !== (parseChannel(s.channel) || {}).id;
+    if (rescan) Object.assign(v, { ids: null, pos: 0, ver: s.ver + 1 });
     if (bot !== s.bot || b.restart) v.started = false;
-    await set(v); return get();
+    await set(v); return pub();
   }));
   return { handle };
 };
@@ -118,13 +139,15 @@ button{width:100%;margin-top:20px;border:0;background:var(--tg-theme-button-colo
 .check{display:flex;gap:8px;align-items:center}.check input{width:auto}#msg{margin-top:14px}
 </style></head><body>
 <label for="channel">Kanal havolasini qo'shish</label><input id="channel" placeholder="https://t.me/kanal_nomi">
+<label for="from">Boshlash posti raqami</label><input id="from" type="number" min="1" inputmode="numeric">
+<label for="to">To'xtash posti raqami</label><input id="to" type="number" min="1" inputmode="numeric">
 <label for="bot">Havola yuboriluvchi bot</label><input id="bot" placeholder="https://t.me/nomi_bot">
 <label for="num">Havolalar orasidagi vaqt</label><div class="row"><input id="num" type="number" min="1" inputmode="numeric"><select id="unit"><option value="1">soniya</option><option value="60">daqiqa</option></select></div>
-<label class="check"><input id="restart" type="checkbox">Birinchi postdan qayta boshlash</label>
+<label class="check"><input id="restart" type="checkbox">Qaytadan skanerlab, boshidan yuborish</label>
 <button id="save">Saqlash</button><div id="msg" role="status"></div>
 <script>
 const $=id=>document.getElementById(id),W=Telegram.WebApp;W.ready();W.expand();
 async function call(body){const r=await fetch("/api/agent",{method:body?"POST":"GET",headers:{"Content-Type":"application/json","X-Init-Data":W.initData},body:body&&JSON.stringify(body)});const j=await r.json();if(!r.ok)throw Error(j.error);return j}
-call().then(s=>{$("channel").value=s.channel;$("bot").value=s.bot;const m=s.interval%60===0;$("num").value=m?s.interval/60:s.interval;$("unit").value=m?60:1}).catch(e=>$("msg").textContent=e.message);
-$("save").onclick=async()=>{$("save").disabled=true;try{await call({channel:$("channel").value,bot:$("bot").value,interval:$("num").value*$("unit").value,restart:$("restart").checked});$("restart").checked=false;$("msg").textContent="Saqlandi. Yoqish uchun botda /agent yozing."}catch(e){$("msg").textContent=e.message}$("save").disabled=false};
+call().then(s=>{$("channel").value=s.channel;$("bot").value=s.bot;$("from").value=s.from;$("to").value=s.to||"";const m=s.interval%60===0;$("num").value=m?s.interval/60:s.interval;$("unit").value=m?60:1}).catch(e=>$("msg").textContent=e.message);
+$("save").onclick=async()=>{$("save").disabled=true;try{await call({channel:$("channel").value,bot:$("bot").value,from:$("from").value,to:$("to").value,interval:$("num").value*$("unit").value,restart:$("restart").checked});$("restart").checked=false;$("msg").textContent="Saqlandi. Yoqish uchun botda /agent yozing."}catch(e){$("msg").textContent=e.message}$("save").disabled=false};
 </script></body></html>`;
