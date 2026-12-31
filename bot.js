@@ -593,6 +593,8 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const kanal = require("./kanal")({ tg, say, esc, ADMINS, C, db, M, sharp, TOKEN, slug, accOf, loader }); // kanal/guruh postlari va «Bot orqali o'qish»
   const menyu = require("./menyu")({ tg, say, esc, ADMINS, C, db, M, P, sharp, dl, up, bz, slug, reset, beginUpload, uploader, isTr, accOf, getPolicy, loader, kanal, tarjimaAccess: access, tarjimaDenied: denied, tarjima: () => tarjima }); // /start menyu, profil, bildirishnoma, tarjimon yuklashi
   const medit = require("./mangaedit")({ app, tg, say, ADMINS, dl, db }); // /MangaEdit
+  const post = require("./post")({ tg, say, esc, ADMINS, M, db, kanal }); // /post
+  const yuklab = require("./yuklab")({ tg, say, ADMINS, C, TOKEN, mtClient, MT_ON }); // ilovani bot orqali berish
   const TG_GIVE = new Map(); // tanga berish: admin id -> { uid }
   async function giveHandle(u) {
     const q = u.callback_query, m = u.message, from = q ? q.from : m && m.from; if (!from || !ADMINS.has(String(from.id))) return false;
@@ -606,6 +608,8 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return true;
   }
   async function handle(u) {
+    if (await yuklab.handle(u).catch(e => (console.error("yuklab:", e), false))) return;
+    if (await post.handle(u).catch(e => (console.error("post:", e), false))) return;
     if (await giveHandle(u).catch(e => (console.error("tanga:", e), false))) return;
     if (await medit.handle(u).catch(e => (console.error("medit:", e), false))) return;
     if (await tarjima.handle(u).catch(e => (console.error("tarjima:", e), false))) return;

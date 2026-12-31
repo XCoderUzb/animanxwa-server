@@ -259,5 +259,5 @@ module.exports = function (X) {
     }
     return false;
   }
-  return { handle, onChapter, refreshApi, readerPost, isReadPayload, cfg, _t: { flush, sweep, findMention, norm, PEND, kbOf, render } };
+  return { handle, onChapter, cardOf, sendCard, refreshApi, readerPost, isReadPayload, cfg, _t: { flush, sweep, findMention, norm, PEND, kbOf, render } };
 };
