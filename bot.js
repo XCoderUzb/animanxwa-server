@@ -16,8 +16,8 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   // ---- 2 GB gacha fayl: MTProto (GramJS). Kerak: TG_API_ID va TG_API_HASH (my.telegram.org) ----
   const API_ID = +(process.env.TG_API_ID || process.env.API_ID || 0), API_HASH = process.env.TG_API_HASH || process.env.API_HASH || "", MT_ON = !!(API_ID && API_HASH);
   const memCap = Math.min(os.totalmem(), (typeof process.constrainedMemory == "function" && process.constrainedMemory()) || Infinity);
-  // PDF ochilganda fayl to'liq RAM ga o'qiladi, shuning uchun katta fayl faqat RAM yetsa qabul qilinadi (MAXBIG_MB bilan o'zgartirsa bo'ladi)
-  const MAXBIG = Math.min(2 * 1024 ** 3, (+process.env.MAXBIG_MB || 0) * 1048576 || Math.max(LIMIT, (memCap - 350 * 1048576) / 2.2));
+  // PDF ochilganda fayl to'liq RAM ga o'qiladi. Standart cheklov 400 MB (1 GB RAM uchun); Railway Variables dagi MAXBIG_MB bilan o'zgartiriladi
+  const MAXBIG = Math.min(2 * 1024 ** 3, (+process.env.MAXBIG_MB || 400) * 1048576);
   console.log(MT_ON ? `Katta fayllar (MTProto): yoqilgan, eng ko'pi ${Math.round(MAXBIG / 1048576)} MB` : "Katta fayllar: o'chiq (TG_API_ID va TG_API_HASH yo'q), 20 MB cheklovi");
   const SS = new Map();
 
