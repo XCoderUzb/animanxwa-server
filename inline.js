@@ -41,7 +41,9 @@ module.exports = function (X) {
     const cover = String(mg.cover || "");
     const img = cover && base ? `${base}/tg/cover/${mg._id}.jpg` : /^https:\/\//i.test(cover) ? cover : "";
     // tayyor Mini App havolasi; Main Mini App sozlanmagan bo'lsa, botdagi o'qish posti ochiladi
-    const read = bot.has_main_web_app ? `https://t.me/${bot.username}?startapp=${mg._id}` : u.bot;
+    // havola nomi bilan: startapp=manhwa_falokat-... (nom lotincha bo'lmasa id_<son>)
+    const sl = new URL(u.web).searchParams.get("s"), sp = sl === String(mg._id) ? "id_" + mg._id : `${String(mg.type || "manga").toLowerCase()}_${sl}`;
+    const read = bot.has_main_web_app ? `https://t.me/${bot.username}?startapp=${sp.length <= 512 ? sp : "id_" + mg._id}` : u.bot;
     const rows = [[{ text: kanal.BTN.web, url: u.web }, { text: kanal.BTN.app, url: u.app }]];
     if (read) rows.push([{ text: kanal.BTN.start, url: read }]);
     return {
