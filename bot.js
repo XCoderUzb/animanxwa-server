@@ -595,6 +595,8 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const medit = require("./mangaedit")({ app, tg, say, ADMINS, dl, db }); // /MangaEdit
   const post = require("./post")({ tg, say, esc, ADMINS, M, db, kanal }); // /post
   const yuklab = require("./yuklab")({ tg, say, ADMINS, C, TOKEN, mtClient, MT_ON }); // ilovani bot orqali berish
+  const pub = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN || "";
+  const agent = require("./agent")({ app, tg, say, esc, ADMINS, C, TOKEN, API_ID, API_HASH, base: pub && (/^https?:\/\//i.test(pub) ? pub : "https://" + pub).replace(/\/+$/, "") }); // /agent va /agent_settings
   const TG_GIVE = new Map(); // tanga berish: admin id -> { uid }
   async function giveHandle(u) {
     const q = u.callback_query, m = u.message, from = q ? q.from : m && m.from; if (!from || !ADMINS.has(String(from.id))) return false;
@@ -608,6 +610,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     return true;
   }
   async function handle(u) {
+    if (await agent.handle(u).catch(e => (console.error("agent:", e), false))) return;
     if (await yuklab.handle(u).catch(e => (console.error("yuklab:", e), false))) return;
     if (await post.handle(u).catch(e => (console.error("post:", e), false))) return;
     if (await giveHandle(u).catch(e => (console.error("tanga:", e), false))) return;

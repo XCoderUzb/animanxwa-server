@@ -1,0 +1,129 @@
+// agent.js — kanal postlari havolasini sizning akkauntingizdan tanlangan botga birma-bir yuboradi.
+// Kerak: TG_API_ID, TG_API_HASH, TG_SESSION (node agent-login.js bilan olinadi)
+const crypto = require("crypto");
+module.exports = ({ app, tg, say, esc, ADMINS, C, TOKEN, base, API_ID, API_HASH }) => {
+  const ID = "agent", SESSION = process.env.TG_SESSION || "", MIN = 5, MAX = 3600;
+  const get = async () => ({ on: false, interval: 30, channel: "", bot: "", last: 0, sent: 0, err: "", ...(await C.findOne({ _id: ID })) });
+  const set = v => C.updateOne({ _id: ID }, { $set: v }, { upsert: true });
+
+  const parseChannel = s => {
+    let m = s.match(/t\.me\/c\/(\d+)/i); if (m) return { id: "-100" + m[1], link: n => `https://t.me/c/${m[1]}/${n}` };
+    m = s.match(/^(?:@|(?:https?:\/\/)?t\.me\/(?:s\/)?)([a-z]\w{3,31})(?:\/\d+)?\/?$/i);
+    return m ? { id: m[1], link: n => `https://t.me/${m[1]}/${n}` } : null;
+  };
+  const parseBot = s => {
+    const m = s.match(/^(?:@|(?:https?:\/\/)?t\.me\/)(\w{2,29}bot)\/?(?:\?start=([\w-]+))?$/i);
+    return m ? { name: m[1], start: m[2] || "" } : null;
+  };
+
+  let client = null, busy = false;
+  const connect = () => client || (client = (async () => {
+    const { TelegramClient } = require("telegram"), { StringSession } = require("telegram/sessions");
+    const c = new TelegramClient(new StringSession(SESSION), API_ID, API_HASH, { connectionRetries: 5, floodSleepThreshold: 0 });
+    c.setLogLevel("error"); await c.connect();
+    if (!(await c.checkAuthorization())) throw Error("TG_SESSION yaroqsiz, qaytadan oling");
+    await c.getDialogs({ limit: 200 }); // yopiq kanallarni ID orqali topish uchun
+    return c;
+  })().catch(e => { client = null; throw e; }));
+
+  async function tick() {
+    if (busy || !SESSION || !API_ID) return; busy = true;
+    try {
+      const s = await get(), now = Date.now();
+      if (!s.on || now < (s.nextAt || 0)) return;
+      // navbatni band qilish: ikki nusxa bir vaqtda yubormasin
+      const lock = await C.updateOne({ _id: ID, on: true, nextAt: s.nextAt || null }, { $set: { nextAt: now + s.interval * 1000 } });
+      if (!lock.modifiedCount) return;
+      const ch = parseChannel(s.channel), bot = parseBot(s.bot); if (!ch || !bot) return;
+      const c = await connect();
+      if (bot.start && !s.started) { await c.sendMessage(bot.name, { message: "/start " + bot.start }); return await set({ started: true }); }
+      const list = await c.getMessages(ch.id, { offsetId: s.last, reverse: true, limit: 30 });
+      let last = s.last, next = null;
+      for (const m of list) { // xizmat xabarlari va albomning qolgan rasmlari o'tkazib yuboriladi
+        const g = m.groupedId ? String(m.groupedId) : "";
+        if (m.action || (g && g === s.group)) { last = m.id; continue; }
+        next = m; break;
+      }
+      if (!next) return await set({ last, err: "" }); // yangi post kutilmoqda
+      await c.sendMessage(bot.name, { message: ch.link(next.id), linkPreview: false });
+      await set({ last: next.id, group: next.groupedId ? String(next.groupedId) : "", sent: s.sent + 1, err: "" });
+    } catch (e) {
+      const wait = e.seconds || 60;
+      console.error("agent:", e.message);
+      await set({ err: e.seconds ? `Telegram ${wait} soniya kutishni so'radi` : e.message, nextAt: Date.now() + (wait + 5) * 1000 });
+    } finally { busy = false; }
+  }
+  setTimeout(() => setInterval(() => tick().catch(e => console.error("agent:", e.message)), 1000), 25000);
+
+  // ---- bot buyruqlari ----
+  const view = s => ({
+    text: `🤖 Agent faoliyati: <b>${s.on ? "Online 🟢" : "O'chirilgan 🔴"}</b>\nYuborildi: ${s.sent}${s.err ? "\n⚠️ " + esc(s.err) : ""}`,
+    reply_markup: { inline_keyboard: [[{ text: s.on ? "O'chirish" : "Yoqish", callback_data: s.on ? "agent:off" : "agent:on" }]] }
+  });
+  const problem = s => !SESSION || !API_ID ? "Serverda TG_API_ID, TG_API_HASH va TG_SESSION kerak." : !parseChannel(s.channel) || !parseBot(s.bot) ? "Avval /agent_settings da kanal va botni kiriting." : "";
+
+  async function handle(u) {
+    const q = u.callback_query, m = q ? q.message : u.message, from = q ? q.from : m && m.from;
+    if (!from || !m || m.chat.type !== "private") return false;
+    const t = q ? q.data || "" : (m.text || "").trim();
+    if (!/^(agent:(on|off)$|\/agent(_settings)?(@\w+)?$)/i.test(t)) return false;
+    if (!ADMINS.has(String(from.id))) return false;
+    const chat_id = m.chat.id;
+    if (q) {
+      const on = t === "agent:on", why = on ? problem(await get()) : "";
+      await tg("answerCallbackQuery", { callback_query_id: q.id, text: why, show_alert: !!why }).catch(() => {});
+      if (why) return true;
+      await set({ on, nextAt: 0, err: "" });
+      await tg("editMessageText", { chat_id, message_id: m.message_id, parse_mode: "HTML", ...view(await get()) }).catch(() => {});
+    } else if (/_settings/i.test(t)) {
+      if (!base) await say(chat_id, "Mini App uchun serverda PUBLIC_URL (https) kerak.");
+      else await tg("sendMessage", { chat_id, text: "⚙️ Mini App ni ochish", reply_markup: { inline_keyboard: [[{ text: "Sozlamalar", web_app: { url: base + "/agent" } }]] } });
+    } else await tg("sendMessage", { chat_id, parse_mode: "HTML", ...view(await get()) });
+    return true;
+  }
+
+  // ---- Mini App ----
+  const isAdmin = data => {
+    const p = new URLSearchParams(data), hash = p.get("hash"); p.delete("hash");
+    const str = [...p].map(([k, v]) => k + "=" + v).sort().join("\n");
+    const key = crypto.createHmac("sha256", "WebAppData").update(TOKEN).digest();
+    if (crypto.createHmac("sha256", key).update(str).digest("hex") !== hash || Date.now() / 1000 - p.get("auth_date") > 86400) return false;
+    try { return ADMINS.has(String(JSON.parse(p.get("user")).id)); } catch (e) { return false; }
+  };
+  const api = fn => async (q, r) => {
+    try { if (!isAdmin(q.headers["x-init-data"] || "")) return r.status(403).json({ error: "Ruxsat yo'q. Botda /agent_settings ni qayta oching." }); r.json(await fn(q.body || {})); }
+    catch (e) { r.status(400).json({ error: e.message }); }
+  };
+  app.get("/agent", (q, r) => r.type("html").send(PAGE));
+  app.get("/api/agent", api(get));
+  app.post("/api/agent", api(async b => {
+    const s = await get(), channel = String(b.channel || "").trim(), bot = String(b.bot || "").trim(), interval = Math.round(+b.interval);
+    if (!parseChannel(channel)) throw Error("Kanal havolasi noto'g'ri. Masalan: https://t.me/kanal_nomi");
+    if (!parseBot(bot)) throw Error("Bot havolasi noto'g'ri. Masalan: https://t.me/nomi_bot");
+    if (!(interval >= MIN && interval <= MAX)) throw Error(`Vaqt ${MIN} soniyadan 60 daqiqagacha bo'lsin.`);
+    const v = { channel, bot, interval, err: "", nextAt: 0 };
+    const newCh = parseChannel(channel).id !== (parseChannel(s.channel) || {}).id;
+    if (newCh || b.restart) Object.assign(v, { last: 0, group: "", sent: 0 });
+    if (bot !== s.bot || b.restart) v.started = false;
+    await set(v); return get();
+  }));
+};
+const PAGE = `<!doctype html><html lang="uz"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent sozlamalari</title><script src="https://telegram.org/js/telegram-web-app.js"></script><style>
+body{margin:0;padding:20px;font:16px system-ui,sans-serif;background:var(--tg-theme-bg-color,#fff);color:var(--tg-theme-text-color,#111)}
+label{display:block;margin:16px 0 6px}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:10px;border:1px solid var(--tg-theme-hint-color,#999);background:var(--tg-theme-secondary-bg-color,#f2f2f2);color:inherit}
+input{width:100%}.row{display:flex;gap:8px}.row input{flex:1}
+button{width:100%;margin-top:20px;border:0;background:var(--tg-theme-button-color,#2481cc);color:var(--tg-theme-button-text-color,#fff)}
+.check{display:flex;gap:8px;align-items:center}.check input{width:auto}#msg{margin-top:14px}
+</style></head><body>
+<label for="channel">Kanal havolasini qo'shish</label><input id="channel" placeholder="https://t.me/kanal_nomi">
+<label for="bot">Havola yuboriluvchi bot</label><input id="bot" placeholder="https://t.me/nomi_bot">
+<label for="num">Havolalar orasidagi vaqt</label><div class="row"><input id="num" type="number" min="1" inputmode="numeric"><select id="unit"><option value="1">soniya</option><option value="60">daqiqa</option></select></div>
+<label class="check"><input id="restart" type="checkbox">Birinchi postdan qayta boshlash</label>
+<button id="save">Saqlash</button><div id="msg" role="status"></div>
+<script>
+const $=id=>document.getElementById(id),W=Telegram.WebApp;W.ready();W.expand();
+async function call(body){const r=await fetch("/api/agent",{method:body?"POST":"GET",headers:{"Content-Type":"application/json","X-Init-Data":W.initData},body:body&&JSON.stringify(body)});const j=await r.json();if(!r.ok)throw Error(j.error);return j}
+call().then(s=>{$("channel").value=s.channel;$("bot").value=s.bot;const m=s.interval%60===0;$("num").value=m?s.interval/60:s.interval;$("unit").value=m?60:1}).catch(e=>$("msg").textContent=e.message);
+$("save").onclick=async()=>{$("save").disabled=true;try{await call({channel:$("channel").value,bot:$("bot").value,interval:$("num").value*$("unit").value,restart:$("restart").checked});$("restart").checked=false;$("msg").textContent="Saqlandi. Yoqish uchun botda /agent yozing."}catch(e){$("msg").textContent=e.message}$("save").disabled=false};
+</script></body></html>`;
