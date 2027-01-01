@@ -612,7 +612,9 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const rawBase = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || process.env.RAILWAY_STATIC_URL || process.env.RAILWAY_PUBLIC_DOMAIN;
   const base = rawBase && (/^https?:\/\//i.test(rawBase) ? rawBase : "https://" + rawBase).replace(/\/+$/, "");
   const inline = require("./inline")({ app, tg, M, db, sharp, base, kanal }); // @bot nom — inline qidiruv
+  const TAPS = { n: 0, last: "" }; // tugma bosilishi botga yetib kelyaptimi (/holat da ko'rinadi)
   async function handle(u) {
+    if (u.callback_query) { TAPS.n++; TAPS.last = String(u.callback_query.data || ""); console.log("tugma keldi:", TAPS.last); }
     if (u.inline_query) return inline.handle(u).catch(e => console.error("inline:", e.message));
     // shu botning inline posti chatga tushsa, unga qayta javob berilmaydi
     if (u.message && u.message.via_bot && String(u.message.via_bot.id) === TOKEN.split(":")[0]) return;
@@ -628,7 +630,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (await reelHandle(u).catch(e => (console.error("reel:", e), false))) return;
     if (await payHandle(u).catch(e => (console.error("pay:", e), false))) return;
     if (u.callback_query) {
-      const q = u.callback_query; tg("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {});
+      const q = u.callback_query; tg("answerCallbackQuery", { callback_query_id: q.id }).catch(e => console.error("answerCallbackQuery:", e.message));
       const id = q.message && q.message.chat.id, who = id ? await uploader(q.from.id) : null; if (!who) return;
       const s = SS.get(id), d = q.data || ""; if (!s) return say(id, "Havola kiriting."); if (s.busy) return; if (who.sub && s.by !== who.sub) return;
       if (d == "cancel") { reset(id); return say(id, "Bekor qilindi. Havola kiriting."); }
@@ -643,7 +645,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
       const w = await tg("getWebhookInfo").catch(() => ({}));
       let host = "yo'q"; try { host = new URL(w.url).host; } catch (e) {}
       const ver = (process.env.RAILWAY_GIT_COMMIT_SHA || process.env.RENDER_GIT_COMMIT || "").slice(0, 7) || "noma'lum";
-      return say(m.chat.id, `Kod versiyasi: <code>${ver}</code>\nWebhook: ${esc(host)}\nOxirgi xato: ${esc(w.last_error_message || "yo'q")}\n${LOCAL ? "💻 Kompyuteringiz online" : "☁️ Bot serverda ishlayapti (kompyuter o'chiq)"}\nRAM: ${mb()} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq · Sessiyalar: ${SS.size}`);
+      return say(m.chat.id, `Kod versiyasi: <code>${ver}</code>\nWebhook: ${esc(host)}\nOxirgi xato: ${esc(w.last_error_message || "yo'q")}\n${LOCAL ? "💻 Kompyuteringiz online" : "☁️ Bot serverda ishlayapti (kompyuter o'chiq)"}\nRAM: ${mb()} MB · Ishlash: ${Math.round(process.uptime() / 60)} daq · Sessiyalar: ${SS.size}\nTelegram yuboradigan turlar: ${esc((w.allowed_updates || []).join(", ") || "standart")}\nKutayotgan: ${w.pending_update_count || 0}\nKelgan tugma bosishlar: ${TAPS.n}${TAPS.last ? " (oxirgisi: " + esc(TAPS.last) + ")" : ""}`);
     }
     // /server: markaziy api.js dan server manzilini qayta o'qiydi va ishlayotganini tekshiradi
     if (m && m.chat.type === "private" && m.from && ADMINS.has(String(m.from.id)) && /^\/server(@\w+)?\s*$/i.test(m.text || "")) {
@@ -705,6 +707,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     // kompyuter o'chsa, botni serverga qaytaradi
     setInterval(async () => { try { if (await pcOnline()) return; const w = await tg("getWebhookInfo"); const railway = !!(process.env.RAILWAY_PUBLIC_DOMAIN || process.env.RAILWAY_STATIC_URL); // Railway asosiy bot: webhook boshqa manzilga o'tib qolsa qaytarib oladi
       if (!w.url) { await hook(); tell("☁️ Kompyuter o'chdi, bot yana serverda"); }
+      else if (w.url === base + "/tg/" + SECRET && w.allowed_updates && !w.allowed_updates.includes("callback_query")) { await hook(); console.log("Webhook tuzatildi: tugmalar (callback_query) o'chib qolgan edi:", w.allowed_updates.join(",")); }
       else if (railway && w.url !== base + "/tg/" + SECRET) { await hook(); console.log("Webhook qayta o'rnatildi (boshqa manzilga o'tib qolgan edi)"); } } catch (e) { console.error("webhook qaytarish:", e.message); } }, 60000);
   }
   return { onChapter: kanal.onChapter }; // server har bir yangi bobdan keyin shuni chaqiradi
