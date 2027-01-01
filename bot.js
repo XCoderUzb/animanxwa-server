@@ -615,7 +615,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const TAPS = { n: 0, last: "" }; // tugma bosilishi botga yetib kelyaptimi (/holat da ko'rinadi)
   const taken = (u, who) => { if (u.callback_query) console.log("tugmani oldi:", who); };
   async function handle(u) {
-    if (u.callback_query) { TAPS.n++; TAPS.last = String(u.callback_query.data || ""); console.log("tugma keldi:", TAPS.last); }
+    if (u.callback_query) { TAPS.n++; TAPS.last = String(u.callback_query.data || ""); const q = u.callback_query, fid = String((q.from && q.from.id) || ""); console.log("tugma keldi:", TAPS.last, `bosgan=${fid} admin=${ADMINS.has(fid)} xabar=${q.message ? q.message.chat.type : "yo'q"}`); }
     if (u.inline_query) return inline.handle(u).catch(e => console.error("inline:", e.message));
     // shu botning inline posti chatga tushsa, unga qayta javob berilmaydi
     if (u.message && u.message.via_bot && String(u.message.via_bot.id) === TOKEN.split(":")[0]) return;
@@ -632,7 +632,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
     if (await payHandle(u).catch(e => (console.error("pay:", e), false))) return taken(u, "pay");
     if (u.callback_query) {
       const q = u.callback_query; tg("answerCallbackQuery", { callback_query_id: q.id }).catch(e => console.error("answerCallbackQuery:", e.message));
-      const id = q.message && q.message.chat.id, who = id ? await uploader(q.from.id) : null; if (!who) return;
+      const id = q.message && q.message.chat.id, who = id ? await uploader(q.from.id) : null; if (!who) return console.log("tugma rad etildi: huquq yo'q yoki xabar yo'q");
       const s = SS.get(id), d = q.data || ""; console.log("yuklash tugmasi:", d, s ? `qadam=${s.step} band=${!!s.busy}` : "sessiya yo'q"); if (!s) return say(id, "Havola kiriting."); if (s.busy) return; if (who.sub && s.by !== who.sub) return;
       if (d == "cancel") { reset(id); return say(id, "Bekor qilindi. Havola kiriting."); }
       if (d == "save") return s.pending ? say(id, "Hali tayyorlanmoqda, kuting...") : save(id, s);
