@@ -22,6 +22,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const SS = new Map();
 
   const tg = async (m, b) => {
+    if (b && b.message_id === 0 && m === "editMessageText") { m = "sendMessage"; const { message_id, ...rest } = b; b = rest; } // tahrirlanadigan xabar noma'lum: yangisini yuboramiz
     const r = await fetch(API + "/" + m, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b || {}) });
     const j = await r.json().catch(() => ({}));
     if (!j.ok) { if (!/not modified/i.test(j.description || "")) console.error("Telegram rad etdi:", m, j.description || r.status); throw Error(j.description || "Telegram xatosi"); }
@@ -616,6 +617,12 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const taken = (u, who) => { if (u.callback_query) console.log("tugmani oldi:", who); };
   async function handle(u) {
     if (u.callback_query) { TAPS.n++; TAPS.last = String(u.callback_query.data || ""); const q = u.callback_query, fid = String((q.from && q.from.id) || ""); console.log("tugma keldi:", TAPS.last, `bosgan=${fid} admin=${ADMINS.has(fid)} xabar=${q.message ? q.message.chat.type : "yo'q"}`); }
+    // tugma bosilganda xabar ma'lumoti kelmasa: shaxsiy chatda chat ID bosgan odamning ID siga teng, javob yangi xabar bo'lib boradi
+    const cq = u.callback_query;
+    if (cq && !cq.message && cq.from) {
+      console.log("tugmada xabar yo'q, kelgan maydonlar:", Object.keys(cq).join(","));
+      cq.message = { message_id: 0, chat: { id: cq.from.id, type: "private" } };
+    }
     if (u.inline_query) return inline.handle(u).catch(e => console.error("inline:", e.message));
     // shu botning inline posti chatga tushsa, unga qayta javob berilmaydi
     if (u.message && u.message.via_bot && String(u.message.via_bot.id) === TOKEN.split(":")[0]) return;
