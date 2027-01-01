@@ -88,10 +88,15 @@ module.exports = ({ app, tg, say, esc, ADMINS, C, TOKEN, base, API_ID, API_HASH 
     if (!ADMINS.has(String(from.id))) return false;
     const chat_id = m.chat.id;
     if (q) {
-      const on = t === "agent:on", why = on ? problem(await get()) : "";
+      const on = t === "agent:on", st = await get();
+      // tugagan ish qayta yoqilsa darrov o'chib qoladi, shuning uchun sababini aytamiz
+      const done = st.ids && st.pos >= st.ids.length ? "Bu ish tugagan. /agent_settings da yangi oraliq kiriting yoki «Qaytadan skanerlab» ni belgilab saqlang." : "";
+      const why = on ? problem(st) || done : "";
       await tg("answerCallbackQuery", { callback_query_id: q.id, text: why, show_alert: !!why }).catch(() => {});
+      console.log("agent tugmasi:", t, why ? "rad: " + why : "bajarilmoqda", `yuborilgan=${st.pos}/${st.ids ? st.ids.length : "-"}`);
       if (why) return true;
       await set({ on, nextAt: 0, err: "", ver: (await get()).ver });
+      console.log("agent saqlandi: on =", (await get()).on);
       await tg("editMessageText", { chat_id, message_id: m.message_id, parse_mode: "HTML", ...view(await get()) }).catch(() => {});
     } else if (/_settings/i.test(t)) {
       if (!base) await say(chat_id, "Mini App uchun serverda PUBLIC_URL (https) kerak.");
