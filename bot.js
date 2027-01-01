@@ -24,7 +24,7 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const tg = async (m, b) => {
     const r = await fetch(API + "/" + m, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b || {}) });
     const j = await r.json().catch(() => ({}));
-    if (!j.ok) throw Error(j.description || "Telegram xatosi");
+    if (!j.ok) { if (!/not modified/i.test(j.description || "")) console.error("Telegram rad etdi:", m, j.description || r.status); throw Error(j.description || "Telegram xatosi"); }
     return j.result;
   };
   const say = (id, text, kb) => tg("sendMessage", { chat_id: id, text, parse_mode: "HTML", link_preview_options: { is_disabled: true }, ...(kb ? { reply_markup: { inline_keyboard: kb } } : {}) }).catch(e => console.error("sendMessage:", e.message));
@@ -613,26 +613,27 @@ module.exports = function ({ app, M, P, bz, notifyChapter, D, C, db, store }) {
   const base = rawBase && (/^https?:\/\//i.test(rawBase) ? rawBase : "https://" + rawBase).replace(/\/+$/, "");
   const inline = require("./inline")({ app, tg, M, db, sharp, base, kanal }); // @bot nom — inline qidiruv
   const TAPS = { n: 0, last: "" }; // tugma bosilishi botga yetib kelyaptimi (/holat da ko'rinadi)
+  const taken = (u, who) => { if (u.callback_query) console.log("tugmani oldi:", who); };
   async function handle(u) {
     if (u.callback_query) { TAPS.n++; TAPS.last = String(u.callback_query.data || ""); console.log("tugma keldi:", TAPS.last); }
     if (u.inline_query) return inline.handle(u).catch(e => console.error("inline:", e.message));
     // shu botning inline posti chatga tushsa, unga qayta javob berilmaydi
     if (u.message && u.message.via_bot && String(u.message.via_bot.id) === TOKEN.split(":")[0]) return;
-    if (await agent.handle(u).catch(e => (console.error("agent:", e), false))) return;
-    if (await yuklab.handle(u).catch(e => (console.error("yuklab:", e), false))) return;
-    if (await post.handle(u).catch(e => (console.error("post:", e), false))) return;
-    if (await giveHandle(u).catch(e => (console.error("tanga:", e), false))) return;
-    if (await medit.handle(u).catch(e => (console.error("medit:", e), false))) return;
-    if (await tarjima.handle(u).catch(e => (console.error("tarjima:", e), false))) return;
-    if (await kanal.handle(u).catch(e => (console.error("kanal:", e), false))) return;
-    if (await menyu.handle(u).catch(e => (console.error("menyu:", e), false))) return;
-    if (await reelLink(u).catch(e => (console.error("reelLink:", e), false))) return;
-    if (await reelHandle(u).catch(e => (console.error("reel:", e), false))) return;
-    if (await payHandle(u).catch(e => (console.error("pay:", e), false))) return;
+    if (await agent.handle(u).catch(e => (console.error("agent:", e), false))) return taken(u, "agent");
+    if (await yuklab.handle(u).catch(e => (console.error("yuklab:", e), false))) return taken(u, "yuklab");
+    if (await post.handle(u).catch(e => (console.error("post:", e), false))) return taken(u, "post");
+    if (await giveHandle(u).catch(e => (console.error("tanga:", e), false))) return taken(u, "tanga");
+    if (await medit.handle(u).catch(e => (console.error("medit:", e), false))) return taken(u, "medit");
+    if (await tarjima.handle(u).catch(e => (console.error("tarjima:", e), false))) return taken(u, "tarjima");
+    if (await kanal.handle(u).catch(e => (console.error("kanal:", e), false))) return taken(u, "kanal");
+    if (await menyu.handle(u).catch(e => (console.error("menyu:", e), false))) return taken(u, "menyu");
+    if (await reelLink(u).catch(e => (console.error("reelLink:", e), false))) return taken(u, "reelLink");
+    if (await reelHandle(u).catch(e => (console.error("reel:", e), false))) return taken(u, "reel");
+    if (await payHandle(u).catch(e => (console.error("pay:", e), false))) return taken(u, "pay");
     if (u.callback_query) {
       const q = u.callback_query; tg("answerCallbackQuery", { callback_query_id: q.id }).catch(e => console.error("answerCallbackQuery:", e.message));
       const id = q.message && q.message.chat.id, who = id ? await uploader(q.from.id) : null; if (!who) return;
-      const s = SS.get(id), d = q.data || ""; if (!s) return say(id, "Havola kiriting."); if (s.busy) return; if (who.sub && s.by !== who.sub) return;
+      const s = SS.get(id), d = q.data || ""; console.log("yuklash tugmasi:", d, s ? `qadam=${s.step} band=${!!s.busy}` : "sessiya yo'q"); if (!s) return say(id, "Havola kiriting."); if (s.busy) return; if (who.sub && s.by !== who.sub) return;
       if (d == "cancel") { reset(id); return say(id, "Bekor qilindi. Havola kiriting."); }
       if (d == "save") return s.pending ? say(id, "Hali tayyorlanmoqda, kuting...") : save(id, s);
       if (d == "multi") { s.multi = true; s.step = "num"; return say(id, "📚 <b>Ko'p bob rejimi</b>\nBoshlang'ich bob raqamini kiriting (masalan: 1). Yuboradigan har bir PDF alohida bob bo'ladi: birinchi fayl shu raqamdan, keyingilari ketma-ket."); }
